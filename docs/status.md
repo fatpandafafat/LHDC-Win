@@ -1,5 +1,35 @@
 # 验证状态
 
+## 0.8.8-r16：耳机端点默认关闭空间音效、断连自动暂停播放（本机执行，听感确认由用户完成）
+
+OPPO Enco X4，Intel 蓝牙适配器，48 kHz，2026-11-19。
+
+### 问题
+
+1. 装上驱动后新建的耳机端点会被 Dolby Access 登记进 Windows 的空间音效渲染器列表，声音设置里的「空间音效」不再停在「关闭」，而是落到 Dolby Atmos。
+2. 耳机断开时，电脑上的媒体还在放（落到别的输出设备继续播），不会跟着停。
+
+### 做法
+
+- 新增 `src/audio/spatial_audio.cpp`：
+  - 用端点的 adapter 身份（驱动实例 `lhdcwin`）找到耳机播放端点。
+  - 端点属性存储里 `{a45429a4-aa63-4480-b7f8-3f2552daee93},*` 这一组就是该端点登记的空间音频渲染器清单（本机实测含 Windows Sonic 与 Dolby Access 的条目）。属性存储接口没有删除能力，因此直接删掉端点 `Properties` 键里属于该属性集的值，端点就没有任何空间渲染器可选。
+  - 同时写 `PKEY_AudioEndpoint_Disable_SysFx`（`{1da5d803-…},5`）为 `ENDPOINT_SYSFX_DISABLED`，公开接口，关掉系统音效链，渲染器即使重新登记也进不来。
+  - 服务每 2 秒执行一次策略（空闲时在服务循环里，播放时在媒体循环的进度段），渲染器被重新登记时会被再次清掉。
+- 新增 `src/audio/media_control.cpp`：用 `Windows.Media.Control` 的 `GlobalSystemMediaTransportControlsSessionManager` 取当前媒体会话，播放中才发 `TryPauseAsync`。
+- 服务侧：推流被异常打断且随后蓝牙判定为断开时，异步线程里暂停媒体；只暂停「本来正在通过耳机播放」的那一路，服务等待耳机期间出错不会误暂停。暂停动作放在独立线程，不阻塞服务看链路。
+- 断连标记的清除时机（2026-11-19 修正）：传输失败比蓝牙连接状态更新先到，若在蓝牙栈仍报「已连接」的那一轮就清掉标记，暂停会被吞掉。现在标记保持粘性，直到蓝牙真正判定为断开才触发暂停，且只有链路重新建流成功（传输不再报错）才清除，避免瞬时误报和重复暂停。
+- 媒体会话属于用户会话，服务以系统身份激活会返回 `2147943460`（服务未安装）。改为服务用 `WTSQueryUserToken` + `CreateProcessAsUserW` 以控制台会话的用户身份拉起 `lhdc-host.exe`，结果经用户临时目录的文件回传，服务读回后记入日志。
+- 设置项（`HKLM\SOFTWARE\LHDC-Win`，DWORD）：`SpatialAudio`（默认 1）、`PauseOnDisconnect`（默认 1）。面板「Windows 效果」一节两个开关即时生效，普通用户对该键有 SetValue 权限，不需要提权。
+- Host 新增命令：`spatial`（查状态）、`spatial off|on`（立即执行策略）、`media-session`（查当前媒体会话）、`pause-media`（手动暂停一次）。
+
+### 验证
+
+- 本机服务实测：端点渲染器登记已清空（`renderer_registered:false`），`Disable_SysFx=1` 已写入，策略重复执行保持幂等（`changed:false`）。
+- 本机实测：服务以用户令牌拉起 `lhdc-host.exe media-session`，日志出现 `media_user_request` → `media_user_process`（exit_code 0）→ `media_session`（session_found true，读到正在播放的 B 站会话），证明断连时走的同一条子进程链路能到达媒体会话；`lhdc-host.exe pause-media <结果文件>` 也确认了子进程执行与结果回写均正常。
+- Host 构建 10 项 CTest 全通过；控制面板项目 0 警告 0 错误。服务已用本机构建重新部署并运行（session 0 监督进程 + session 1 工作进程）。
+- 待用户确认：声音设置里该耳机端点的「空间音效」是否显示为「关闭」；播放中摘下耳机是否自动暂停。后者还需要一次真实断连，服务日志中的 `media_user_request`（argument 为 `pause-media`）与 `media_pause`（paused true）是该跳的证据。
+
 ## 0.8.8-r15：自适应不再一步摔到底、十几秒回到所选码率（本机执行，听感确认由用户完成）
 
 OPPO Enco X4，Intel 蓝牙适配器，48 kHz，2026-11-14。

@@ -8,6 +8,17 @@
 #include "control/rfcomm.hpp"
 #include "transport/windows.hpp"
 namespace lhdc {
+namespace {
+// A policy switch that the panel writes. A missing or unusable value falls
+// back to the default instead of throwing, because the audio path reads it
+// while a stream is running.
+bool policy_enabled(const wchar_t* name,bool fallback) {
+    DWORD value=0,size=sizeof(value);
+    const auto result=RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\LHDC-Win",name,RRF_RT_REG_DWORD,nullptr,&value,&size);
+    if(result!=ERROR_SUCCESS||value>1) return fallback;
+    return value!=0;
+}
+}
 bool adaptive_bitrate_enabled() {
     DWORD enabled=0,size=sizeof(enabled);
     const auto result=RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\LHDC-Win",L"AdaptiveBitrate",RRF_RT_REG_DWORD,nullptr,&enabled,&size);
@@ -15,6 +26,8 @@ bool adaptive_bitrate_enabled() {
     if(result!=ERROR_SUCCESS || enabled>1) throw std::runtime_error("Adaptive bitrate setting is invalid, Win32="+std::to_string(result));
     return enabled!=0;
 }
+bool spatial_audio_enabled() { return policy_enabled(L"SpatialAudio",true); }
+bool pause_on_disconnect_enabled() { return policy_enabled(L"PauseOnDisconnect",true); }
 void publish_active_bitrate(unsigned kbps) {
     const DWORD value=kbps;
     const auto result=RegSetKeyValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\LHDC-Win",L"ActiveBitrate",REG_DWORD,&value,sizeof(value));
@@ -132,6 +145,9 @@ void inspect_audio_service() {
         << ",\"peer_capabilities\":" << json_string(avdtp::hex(caps)) << ",\"capability_revision\":"<<current_revision<<",\"media_mtu\":"<<mtu
         << ",\"adaptive_bitrate\":"<<(adaptive_bitrate_enabled()?"true":"false")<<",\"active_kbps\":"<<active
         << ",\"active_sample_rate\":"<<active_rate<<",\"active_bits\":"<<active_bits
-        << ",\"ceiling_kbps\":"<<ceiling<<"}\n";
+        << ",\"ceiling_kbps\":"<<ceiling
+        << ",\"spatial_audio\":"<<(spatial_audio_enabled()?"true":"false")
+        << ",\"pause_on_disconnect\":"<<(pause_on_disconnect_enabled()?"true":"false")
+        << "}\n";
 }
 }

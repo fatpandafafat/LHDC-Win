@@ -17,7 +17,7 @@ public partial class MainWindow : Window {
     private JsonArray? rates, bitDepths;
     private string peerCaps = "", service = "", logFile = "";
     private int sampleRate = 48000, bits = 16, preferredKbps = 400;
-    private bool initializing = true, busy, refreshing, updatingParameters;
+    private bool initializing = true, busy, refreshing, updatingParameters, updatingEffects;
     private bool audioServiceRunning, profileEditable, modePendingConnection;
     private bool formatEdited, bitrateEdited, modeEdited, updatingMode;
     private bool deviceAvailable;
@@ -154,6 +154,21 @@ public partial class MainWindow : Window {
         bitrateEdited = true;
         Edited();
     }
+    private void SpatialAudioChanged(object sender, RoutedEventArgs e) => ApplyEffects();
+    private void PauseOnDisconnectChanged(object sender, RoutedEventArgs e) => ApplyEffects();
+    // The two effects are read by the service while it runs, so a change
+    // takes effect without reinstalling the driver.
+    private void ApplyEffects() {
+        if (initializing || updatingEffects) return;
+        try {
+            NativeClient.ApplyEffects(SpatialAudioBox.IsChecked != false, PauseOnDisconnectBox.IsChecked != false);
+            StatusText.Text = "已更新 Windows 效果设置";
+        }
+        catch (Exception error) {
+            StatusText.Text = "无法写入设置：" + error.Message;
+            Log(error.ToString());
+        }
+    }
     private void ParameterChanged(object sender, SelectionChangedEventArgs e) {
         if (initializing || updatingParameters) return;
         if (BitrateBox.SelectedItem is Choice choice) preferredKbps = choice.Value;
@@ -240,6 +255,12 @@ public partial class MainWindow : Window {
         int problem = target?["problem"]?.GetValue<int>() ?? -1;
         audioServiceRunning = audio["running"]!.GetValue<bool>();
         profileEditable = audio["profile_editable"]?.GetValue<bool>() == true;
+        updatingEffects = true;
+        try {
+            SpatialAudioBox.IsChecked = audio["spatial_audio"]?.GetValue<bool>() ?? true;
+            PauseOnDisconnectBox.IsChecked = audio["pause_on_disconnect"]?.GetValue<bool>() ?? true;
+        }
+        finally { updatingEffects = false; }
         int activeKbps = audio["active_kbps"]?.GetValue<int>() ?? 0;
         ActiveBitrateText.Text = activeKbps > 0 ? $"当前播放：{activeKbps} kbps" : "";
         ActiveBitrateText.Visibility = activeKbps > 0 ? Visibility.Visible : Visibility.Collapsed;

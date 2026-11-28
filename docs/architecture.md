@@ -104,6 +104,14 @@ Windows 原生统一端点负责 HFP 路由及所需的 16 kHz 单声道转换�
 
 麦克风不连续标记与设备帧位置缺口分别记录；标记不直接等同于可听丢音，帧位置连续也不能排除底层补偿或无线缺损。当前对照与 ETW 结论见 [验证状态](status.md)。
 
+## Windows 效果与断连处理
+
+Windows 把端点可用的空间音频渲染器登记在端点属性存储里（属性集 `{a45429a4-aa63-4480-b7f8-3f2552daee93}`），本机实测含 Windows Sonic 与 Dolby Access 的条目。`src/audio/spatial_audio.cpp` 按 adapter 身份（驱动实例 `lhdcwin`）认出耳机播放端点，删除该属性集的全部值使端点不再提供任何渲染器，并写 `PKEY_AudioEndpoint_Disable_SysFx` 为 `ENDPOINT_SYSFX_DISABLED` 关掉系统音效链，渲染器重新登记也进不来。属性存储接口没有删除能力，删除动作直接落在端点 `Properties` 键。服务每 2 秒执行一次策略，空闲时在服务循环里，播放时在媒体循环的进度段。
+
+端点断开时电脑上的媒体不会自动停。`src/audio/media_control.cpp` 用 `Windows.Media.Control` 的 `GlobalSystemMediaTransportControlsSessionManager` 取当前媒体会话，仅在会话处于播放态时发 `TryPauseAsync`。服务只在「推流被异常打断」且「随后蓝牙判定为断开」时触发，因此等待耳机期间报错不会误暂停别的媒体；暂停动作在独立线程上执行，不阻塞服务观察链路。
+
+两个行为都可关闭：`HKLM\SOFTWARE\LHDC-Win` 的 `SpatialAudio` 与 `PauseOnDisconnect`（DWORD，默认 1），面板「Windows 效果」一节即时生效。
+
 ## 传输与部署
 
 软件枚举 Windows 已配对的标准 Audio Sink，使用服务 GUID 和实际设备实例读取地址、名称、ContainerId 与驱动状态，不按品牌、VID/PID 或名称过滤播放目标。面板允许在多个配对设备中选择。安装器将实例保存至管理员可写的 `HKLM\SOFTWARE\LHDC-Win\Device\InstanceId`，服务只操作这一实例；设备消失时不转用其他耳机。没有保存选择时，已有唯一 LHDC 绑定或唯一候选可作为默认，多台候选必须明确选择。一次只管理一台 LHDC 耳机，换设备前恢复原设备的 Windows 音频。

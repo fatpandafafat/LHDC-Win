@@ -9,6 +9,8 @@
 #include "audio/wasapi.hpp"
 #include "audio/direct_pcm.hpp"
 #include "audio/hfp_activity.hpp"
+#include "audio/media_control.hpp"
+#include "audio/spatial_audio.hpp"
 #include "service/status.hpp"
 #include "control/rfcomm.hpp"
 #include "media_session.hpp"
@@ -26,6 +28,13 @@ static void write_u32(std::ostream& out,std::uint32_t value) {
 static std::filesystem::path file_path(const char* text) {
     const std::string value(text);
     return std::filesystem::path(std::u8string(value.begin(),value.end()));
+}
+// A request that runs in another process reports its result through a file,
+// because the standard output of that process does not reach the caller.
+static void write_result(const char* path,const std::string& line) {
+    std::ofstream out(file_path(path),std::ios::binary|std::ios::trunc);
+    if(!out) return;
+    out << line << "\n";
 }
 static void encode_wav(const char* input,const char* output,std::uint32_t mtu,std::uint32_t kbps=400,bool media=false) {
     const auto wav=lhdc::read_wav(file_path(input));
@@ -138,7 +147,7 @@ static void profile_options(const av::Bytes& raw,std::uint32_t mtu=0) {
 static int run(int argc,char** argv) {
     std::cout << std::unitbuf;
     try {
-        if (argc<2) throw std::invalid_argument("Usage: lhdc-host [--device INSTANCE] targets | target | probe RATE BITS KBPS | hires [on|off] | inspect | connection ADDRESS | audio-connection | audio-detach | audio-status | active-bitrate | hfp-status | call-probe SECONDS | audio-devices | audio-inputs | direct-pcm | direct-formats | direct-capture SECONDS FILE | render-wav ENDPOINT WAV [REPEATS] | make-test-wav FILE [SECONDS [RATE BITS]] | encode WAV RECORDS [PAYLOAD_MTU [KBPS]] | packetize WAV RECORDS OUT_MTU KBPS | profile-check RATE BITS KBPS | profile-options HEX | configure HEX RATE BITS KBPS | decode-caps HEX | latency ENDPOINT");
+        if (argc<2) throw std::invalid_argument("Usage: lhdc-host [--device INSTANCE] targets | target | probe RATE BITS KBPS | hires [on|off] | inspect | connection ADDRESS | audio-connection | audio-detach | audio-status | active-bitrate | hfp-status | call-probe SECONDS | audio-devices | audio-inputs | direct-pcm | direct-formats | direct-capture SECONDS FILE | render-wav ENDPOINT WAV [REPEATS] | make-test-wav FILE [SECONDS [RATE BITS]] | encode WAV RECORDS [PAYLOAD_MTU [KBPS]] | packetize WAV RECORDS OUT_MTU KBPS | profile-check RATE BITS KBPS | profile-options HEX | configure HEX RATE BITS KBPS | decode-caps HEX | latency ENDPOINT | spatial [off|on] | media-session | pause-media");
         const std::string command=argv[1];
         if (command=="make-test-wav" && (argc==3 || argc==4 || argc==6 || argc==7)) {
             const std::string option=argc==7?argv[6]:"";
@@ -191,6 +200,30 @@ static int run(int argc,char** argv) {
         else if (command=="latency" && argc==3) lhdc::inspect_endpoint_latency(argv[2]);
         else if (command=="render-wav" && (argc==4 || argc==5)) lhdc::render_wav(argv[2],file_path(argv[3]),argc==5?number(argv[4]):1);
         else if (command=="connection" && argc==3) lhdc::inspect_connection(address(argv[2]));
+        else if (command=="spatial" && argc==2) lhdc::inspect_spatial_audio();
+        else if (command=="spatial" && argc==3 && (std::string(argv[2])=="off" || std::string(argv[2])=="on"))
+            lhdc::apply_spatial_audio_policy(std::string(argv[2])=="off");
+        else if (command=="pause-media" && (argc==2||argc==3)) {
+            const auto outcome=lhdc::pause_current_media();
+            const auto line=std::string("{\"event\":\"media_pause\",\"session_found\":")+(outcome.session_found?"true":"false")
+                +",\"application\":"+lhdc::json_string(outcome.application)
+                +",\"playback_status\":"+std::to_string(outcome.playback_status)
+                +",\"was_playing\":"+(outcome.was_playing?"true":"false")
+                +",\"paused\":"+(outcome.paused?"true":"false")
+                +",\"error\":"+lhdc::json_string(outcome.error)+"}";
+            std::cout << line << "\n";
+            if(argc==3) write_result(argv[2],line);
+        }
+        else if (command=="media-session" && (argc==2||argc==3)) {
+            const auto outcome=lhdc::inspect_media_session();
+            const auto line=std::string("{\"event\":\"media_session\",\"session_found\":")+(outcome.session_found?"true":"false")
+                +",\"application\":"+lhdc::json_string(outcome.application)
+                +",\"playback_status\":"+std::to_string(outcome.playback_status)
+                +",\"was_playing\":"+(outcome.was_playing?"true":"false")
+                +",\"error\":"+lhdc::json_string(outcome.error)+"}";
+            std::cout << line << "\n";
+            if(argc==3) write_result(argv[2],line);
+        }
 #endif
         else throw std::invalid_argument("Unknown command or invalid arguments");
         return 0;

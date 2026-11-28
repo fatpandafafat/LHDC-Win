@@ -7,6 +7,7 @@
 #include "audio/direct_pcm.hpp"
 #include "audio/hfp_activity.hpp"
 #include "audio/pcm_reader.hpp"
+#include "audio/spatial_audio.hpp"
 #include "audio/windows_audio.hpp"
 #include "host/media_session.hpp"
 #include "host/pacer.hpp"
@@ -15,11 +16,18 @@
 #include "transport/windows.hpp"
 #include "control/rfcomm.hpp"
 #include <chrono>
+#include <array>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <thread>
 #include <algorithm>
+#include <shlobj.h>
+#include <userenv.h>
+#include <wtsapi32.h>
 namespace lhdc {
 Profile service_profile() {
+
     Profile profile{}; DWORD size=sizeof(profile);
     static_assert(sizeof(Profile)==12);
     const auto result=RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\LHDC-Win",L"Profile",RRF_RT_REG_BINARY,nullptr,&profile,&size);
@@ -50,6 +58,119 @@ bool stopped(HANDLE stop) {
     const auto result=WaitForSingleObject(stop,0);
     if (result!=WAIT_OBJECT_0 && result!=WAIT_TIMEOUT) throw std::runtime_error("Service stop wait failed");
     return result==WAIT_OBJECT_0;
+}
+// The spatial audio policy keeps the endpoint free of a renderer. Dolby
+// Access registers its renderer when the endpoint appears, so the policy is
+// applied again while the stream runs.
+void apply_spatial_policy() {
+    try { apply_spatial_audio_policy(spatial_audio_enabled()); }
+    catch (const std::exception& error) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"spatial_audio_error\",\"message\":"<<json_string(error.what())<<"}"<<std::endl;
+    }
+}
+// The media session broker belongs to the user session. A process that runs
+// with the system token cannot reach it, so the request is handed to the
+// host binary running as the user who owns the session.
+bool run_as_user(const wchar_t* argument) {
+    const auto session=WTSGetActiveConsoleSessionId();
+    std::osyncstream(std::cout)<<"{\"event\":\"media_user_request\",\"argument\":"<<json_string(audio_utf8(argument))
+        <<",\"session\":"<<static_cast<long long>(session)<<"}"<<std::endl;
+    if(session==0xFFFFFFFF||session==0) return false;
+    HANDLE raw=nullptr;
+    if(!WTSQueryUserToken(session,&raw)) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"media_user_token_failed\",\"error\":"<<std::to_string(GetLastError())<<"}"<<std::endl;
+        return false;
+    }
+    AudioHandle token(raw);
+    std::array<wchar_t,32768> path{};
+    const auto length=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
+    if(!length||length==path.size()) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"media_user_path_failed\",\"error\":"<<std::to_string(GetLastError())<<"}"<<std::endl;
+        return false;
+    }
+    const std::filesystem::path executable(path.data());
+    const auto host=(executable.parent_path()/L"lhdc-host.exe").wstring();
+    if(!std::filesystem::exists(host)) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"media_user_host_missing\",\"path\":"<<json_string(audio_utf8(host.c_str()))<<"}"<<std::endl;
+        return false;
+    }
+    auto command=L"\""+host+L"\" "+argument;
+    // The child reports its result through a file, because the standard
+    // output of a process in the user session does not reach the service.
+    // The file sits in the profile of the user, who is allowed to write it.
+    DWORD profile_size=0;
+    // The first call reports the size that the directory needs.
+    GetUserProfileDirectoryW(token.get(),nullptr,&profile_size);
+    if(!profile_size) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"media_user_profile_failed\",\"error\":"<<std::to_string(GetLastError())<<"}"<<std::endl;
+        return false;
+    }
+    std::wstring profile_text(profile_size,L'\0');
+    if(!GetUserProfileDirectoryW(token.get(),profile_text.data(),&profile_size)) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"media_user_profile_failed\",\"error\":"<<std::to_string(GetLastError())<<"}"<<std::endl;
+        return false;
+    }
+    profile_text.resize(wcslen(profile_text.c_str()));
+    const auto result=std::filesystem::path(profile_text)/L"AppData"/L"Local"/L"Temp"/
+        (L"lhdc-media-"+std::to_wstring(GetCurrentProcessId())+L".json");
+    command+=L" \""+result.wstring()+L"\"";
+    // The result is written to the service log, so the outcome of the
+    // request is recorded next to the event that caused it.
+    PWSTR directory=nullptr;
+    if(FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData,0,nullptr,&directory))) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"media_user_programdata_failed\",\"error\":"<<std::to_string(GetLastError())<<"}"<<std::endl;
+        return false;
+    }
+    std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> memory(directory,&CoTaskMemFree);
+    const auto log=std::filesystem::path(directory)/L"LHDC-Win"/L"service.jsonl";
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes),nullptr,TRUE};
+    // The handle has to be inheritable, otherwise the child keeps an empty
+    // standard output and its report never reaches the log.
+    const auto handle=CreateFileW(log.c_str(),FILE_APPEND_DATA,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,&attributes);
+    STARTUPINFOW startup{};startup.cb=sizeof(startup);
+    startup.lpDesktop=const_cast<LPWSTR>(L"winsta0\\default");
+    startup.dwFlags=STARTF_USESHOWWINDOW|STARTF_USESTDHANDLES;
+    startup.wShowWindow=SW_HIDE;
+    startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput=handle;startup.hStdError=handle;
+    PROCESS_INFORMATION process{};
+    const auto created=CreateProcessAsUserW(token.get(),host.c_str(),command.data(),nullptr,nullptr,TRUE,
+        CREATE_NO_WINDOW|STARTF_USESTDHANDLES,nullptr,executable.parent_path().c_str(),&startup,&process);
+    const auto error=GetLastError();
+    const auto log_handle=handle;
+    if(handle!=INVALID_HANDLE_VALUE) CloseHandle(handle);
+    if(!created) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"media_user_process_failed\",\"error\":"<<std::to_string(error)<<"}"<<std::endl;
+        return false;
+    }
+    // The result of the request is written by the child, so the outcome is
+    // known before the request is reported as done.
+    WaitForSingleObject(process.hProcess,15000);
+    DWORD code=0;
+    GetExitCodeProcess(process.hProcess,&code);
+    CloseHandle(process.hThread);CloseHandle(process.hProcess);
+    std::ifstream report(result,std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(report)),std::istreambuf_iterator<char>());
+    report.close();
+    std::error_code ignored;
+    std::filesystem::remove(result,ignored);
+    std::osyncstream(std::cout)<<"{\"event\":\"media_user_process\",\"argument\":"<<json_string(audio_utf8(argument))
+        <<",\"exit_code\":"<<code<<",\"log_handle\":"<<(log_handle==INVALID_HANDLE_VALUE?"invalid":"valid")<<"}"<<std::endl;
+    if(!content.empty()) {
+        while(!content.empty()&&(content.back()=='\n'||content.back()=='\r')) content.pop_back();
+        std::osyncstream(std::cout)<<content<<std::endl;
+    }
+    return code==0;
+}
+// A stream that the link dropped leaves the media playing on another device.
+// The pause runs on its own thread so the service keeps watching the link.
+void pause_media_on_disconnect() {
+    if(!pause_on_disconnect_enabled()) return;
+    std::thread([]{
+        if(!run_as_user(L"pause-media")) {
+            std::osyncstream(std::cerr)<<"{\"event\":\"media_pause_on_disconnect\",\"paused\":false,\"error\":\"The user session could not be reached\"}"<<std::endl;
+        }
+    }).detach();
 }
 void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) {
     AudioTask priority; Pacer pacer;
@@ -171,6 +292,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
         << ",\"input_sample_rate\":" << state.SampleRate << ",\"input_bits\":" << state.Bits << ",\"input_float\":" << (state.FloatingPoint?"true":"false")
         << ",\"media_send_window\":" << LHDC_MEDIA_SEND_WINDOW << ",\"resampling\":false}" << std::endl;
     ProgressLog progress(std::cout);
+    auto next_spatial_policy=std::chrono::steady_clock::now();
     while (!stopped(stop)) {
         if(std::chrono::steady_clock::now()>=next_hfp_check) {
             // The watcher polls the call state on its own thread, so reading it
@@ -233,6 +355,10 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
         frames+=packet.frames; ++packets; bytes+=sdu.size();
         if (std::chrono::steady_clock::now()-report>=std::chrono::seconds(1)) {
             const auto report_started=std::chrono::steady_clock::now();
+            if (std::chrono::steady_clock::now()>=next_spatial_policy) {
+                next_spatial_policy=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+                apply_spatial_policy();
+            }
             const auto requested=service_profile();
             if (requested.sample_rate!=quality.sample_rate || requested.bits!=quality.bits || revision!=capability_revision()) break;
             const auto requested_adaptive=adaptive_bitrate_enabled();
@@ -322,8 +448,17 @@ void serve_audio(HANDLE stop,unsigned duration_seconds) {
     ComApartment apartment(COINIT_MULTITHREADED);
     std::unique_ptr<HfpWatcher> hfp;
     bool was_hfp=false;
+    // A stream that was running when the link dropped leaves the media
+    // playing on another device.
+    bool interrupted=false;
+    bool streaming=false;
+    auto next_spatial_policy=std::chrono::steady_clock::now();
     publish_active_bitrate(0);
     const auto started=std::chrono::steady_clock::now();
+    // The media session broker belongs to the user session, so the probe runs
+    // with the token of the user who owns it. The report shows whether the
+    // machine has a media session that a lost link can pause.
+    std::thread([]{ run_as_user(L"media-session"); }).detach();
     std::jthread duration;
     if (duration_seconds) duration=std::jthread([&](std::stop_token token) {
         while (!token.stop_requested() && !stopped(stop)) {
@@ -336,6 +471,18 @@ void serve_audio(HANDLE stop,unsigned duration_seconds) {
         try {
             const auto profile=service_profile();
             const bool connected=bluetooth_connected(target_device().address);
+            // The flag stays set while the bluetooth stack still reports the
+            // device as connected. A transport failure reaches this loop
+            // before the connection state is updated, and clearing the flag
+            // on that first report would swallow the pause.
+            if (!connected && interrupted) {
+                interrupted=false;
+                pause_media_on_disconnect();
+            }
+            if (std::chrono::steady_clock::now()>=next_spatial_policy) {
+                next_spatial_policy=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+                apply_spatial_policy();
+            }
             sync_audio_connection(connected);
             if (connected) {
                 claim_avrcp_controller();
@@ -356,14 +503,23 @@ void serve_audio(HANDLE stop,unsigned duration_seconds) {
                 const auto path=find_direct_pcm();
                 if (path) {
                     DirectPcm pcm(*path);
+                    streaming=true;
                     transfer(pcm,stop,profile,*hfp);
+                    streaming=false;
                     retry=false;
+                    // The link is healthy again, so a later drop is a new event
+                    // and must not pause the media a second time.
+                    interrupted=false;
                 }
             } else {
                 hfp.reset();
                 was_hfp=false;
             }
         } catch (const std::exception& error) {
+            // Only a stream that was running when the failure happened counts
+            // as a lost link. A failure while the service waits for the
+            // headphones leaves the media alone.
+            if(streaming) interrupted=true;
             hfp.reset();
             was_hfp=false;
             std::cerr << "{\"event\":\"service_audio_error\",\"message\":" << json_string(error.what()) << "}" << std::endl;

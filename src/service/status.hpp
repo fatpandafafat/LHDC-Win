@@ -1,6 +1,12 @@
 #pragma once
 namespace lhdc {
 bool adaptive_bitrate_enabled();
+// The headphone endpoint keeps no spatial audio renderer, so Dolby Atmos and
+// the other renderers do not process the stream. Enabled unless the setting
+// says otherwise.
+bool spatial_audio_enabled();
+// The media that played to the headphones is paused when the link drops.
+bool pause_on_disconnect_enabled();
 void publish_active_bitrate(unsigned kbps);
 void publish_active_format(unsigned sample_rate, unsigned bits);
 // The rate the profile asks for. The adaptive control may be playing a lower

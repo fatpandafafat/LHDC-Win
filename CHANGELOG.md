@@ -1,5 +1,17 @@
 # 更新日志
 
+## 0.8.8-r16 — 2026-11-28
+
+耳机端点默认关闭空间音效，耳机断开时电脑上的媒体跟着停。
+
+- **耳机端点不再被空间音效渲染器接管**。装上驱动后新建的耳机端点会被 Dolby Access 登记进 Windows 的空间音效渲染器列表，声音设置里的「空间音效」不再停在「关闭」而是落到 Dolby Atmos。新增 `src/audio/spatial_audio.cpp`：按端点的 adapter 身份（驱动实例 `lhdcwin`）认出耳机播放端点，删掉端点属性存储里 `{a45429a4-aa63-4480-b7f8-3f2552daee93}` 这一组渲染器登记值，并写 `PKEY_AudioEndpoint_Disable_SysFx` 为 `ENDPOINT_SYSFX_DISABLED` 关掉系统音效链。属性存储接口没有删除能力，删除动作直接落在端点 `Properties` 键。服务每 2 秒执行一次策略，渲染器被重新登记时会被再次清掉。
+- **耳机断开时电脑上的媒体自动暂停**。此前摘下耳机后电脑上的媒体落到别的输出设备继续播，不会跟着停。新增 `src/audio/media_control.cpp`，用 `Windows.Media.Control` 的 `GlobalSystemMediaTransportControlsSessionManager` 取当前媒体会话，仅在会话处于播放态时发 `TryPauseAsync`。
+- **只在真正断连时暂停**。服务仅在「推流被异常打断」且「随后蓝牙判定为断开」时触发；等待耳机期间报错不会误暂停别的媒体。断连标记保持粘性，直到蓝牙真正判定为断开才触发暂停，链路重新建流成功后才清除，避免瞬时误报与重复暂停。暂停动作在独立线程上执行，不阻塞服务观察链路。
+- **媒体会话按用户身份访问**。媒体会话属于用户会话，服务以系统身份激活会失败。改为服务用 `WTSQueryUserToken` + `CreateProcessAsUserW` 以控制台会话的用户身份拉起 `lhdc-host.exe`，结果经用户临时目录的文件回传，服务读回后记入日志。
+- **两个行为可关闭**。`HKLM\SOFTWARE\LHDC-Win` 的 `SpatialAudio` 与 `PauseOnDisconnect`（DWORD，默认 1），面板「Windows 效果」一节即时生效，普通用户对该键有 SetValue 权限，不需要提权。
+- **Host 新增命令**：`spatial`（查状态）、`spatial off|on`（立即执行策略）、`media-session`（查当前媒体会话）、`pause-media`（手动暂停一次）。
+- **驱动包版本升到 0.8.8.15（传输）与 0.8.8.8（音频）**。本版没有改驱动源码，但重建出来的可执行文件与旧版本字节不同（时间戳与调试目录）。沿用旧版本号会让 Windows 复用 DriverStore 里已发布的旧包，包里的二进制永远装不上，而且每次部署都会认为已装驱动与包不一致而重新绑定驱动。`DriverVer` 日期取构建当天的 UTC 日期（`inf2cat` 按 UTC 判定）。
+
 ## 0.8.8-r15 — 2026-11-14
 
 自适应不再一步摔到协议最低档，也不再用一两分钟爬回用户选的码率。

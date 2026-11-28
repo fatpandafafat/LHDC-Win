@@ -89,6 +89,16 @@
                                     <TextBlock x:Name="ActiveBitrateText" Style="{StaticResource Hint}" Margin="0,7,0,0"/>
                                 </StackPanel>
                             </Grid>
+                            <Border Height="1" Background="{StaticResource Line}" Margin="0,24,0,0"/>
+                            <Grid Margin="0,24,0,0">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="132"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <TextBlock Text="Windows 效果" VerticalAlignment="Top" Margin="0,11,0,0"/>
+                                <StackPanel Grid.Column="1">
+                                    <CheckBox x:Name="SpatialAudioBox" Content="关闭空间音效（Dolby Atmos 等）" Click="SpatialAudioChanged"/>
+                                    <CheckBox x:Name="PauseOnDisconnectBox" Content="耳机断开时暂停播放" Margin="0,16,0,0" Click="PauseOnDisconnectChanged"/>
+                                    <TextBlock x:Name="EffectsHint" Style="{StaticResource Hint}" Margin="0,7,0,0" TextWrapping="Wrap" Text="立即生效，无需重新安装驱动。"/>
+                                </StackPanel>
+                            </Grid>
                         </StackPanel>
                     </Border>
                 </ScrollViewer>

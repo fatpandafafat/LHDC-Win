@@ -30,6 +30,22 @@ public sealed class NativeClient {
         key.SetValue("Profile",value,RegistryValueKind.Binary);
         key.SetValue("AdaptiveBitrate",profile.AdaptiveBitrate?1:0,RegistryValueKind.DWord);
     }
+    // The two Windows effects the service applies. A missing or unusable value
+    // means the default, which keeps both effects in place.
+    public static (bool SpatialAudio,bool PauseOnDisconnect) InstalledEffects() {
+        using var key=Registry.LocalMachine.OpenSubKey(@"SOFTWARE\LHDC-Win");
+        return (PolicyEnabled(key,"SpatialAudio"),PolicyEnabled(key,"PauseOnDisconnect"));
+    }
+    public static void ApplyEffects(bool spatialAudio,bool pauseOnDisconnect) {
+        using var key=Registry.LocalMachine.OpenSubKey(@"SOFTWARE\LHDC-Win",RegistryKeyPermissionCheck.ReadWriteSubTree,RegistryRights.SetValue)
+            ?? throw new IOException("LHDC 配置尚未安装");
+        key.SetValue("SpatialAudio",spatialAudio?1:0,RegistryValueKind.DWord);
+        key.SetValue("PauseOnDisconnect",pauseOnDisconnect?1:0,RegistryValueKind.DWord);
+    }
+    private static bool PolicyEnabled(RegistryKey? key,string name) {
+        if(key?.GetValue(name) is not int value||value<0||value>1) return true;
+        return value==1;
+    }
     private readonly string applicationRoot;
     private readonly string powerShellExecutable;
     public NativeClient() {
