@@ -11,6 +11,7 @@
 #include "host/json.hpp"
 #include "signature.hpp"
 #include "driver_payload.hpp"
+#include "driver_store.hpp"
 #include "audio/direct_pcm.hpp"
 namespace {
 constexpr GUID media_class={0x4d36e96c,0xe325,0x11ce,{0xbf,0xc1,0x08,0x00,0x2b,0xe1,0x03,0x18}};
@@ -104,6 +105,10 @@ int wmain(int argc,wchar_t** argv) {
             lhdc::verify_package_signature(inf.parent_path(),argv[3],L"lhdc-audio");
             wchar_t destination[MAX_PATH]{};
             if (!SetupCopyOEMInfW(inf.c_str(),nullptr,SPOST_PATH,0,destination,MAX_PATH,nullptr,nullptr)) win_error("Audio child package staging");
+            // A superseded package of this project would make setupapi mark the
+            // render service for reconfiguration, which removes the service key
+            // at the next boot and blocks every later install of the child.
+            lhdc::remove_superseded_packages(L"lhdc-render",std::filesystem::path(destination).filename().c_str());
             std::cout << "{\"event\":\"audio_package_staged\",\"inf\":" << lhdc::json_string(utf8(destination)) << "}\n";
             return 0;
         }

@@ -38,6 +38,13 @@ std::vector<char> read_file(const std::wstring& path) {
     if (!file) throw std::runtime_error("Driver image "+narrow(path)+" cannot be read");
     return std::vector<char>((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
 }
+bool service_key_exists(const wchar_t* service) {
+    const std::wstring key=L"SYSTEM\\CurrentControlSet\\Services\\"+std::wstring(service);
+    HKEY handle=nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,key.c_str(),0,KEY_READ,&handle)!=ERROR_SUCCESS) return false;
+    RegCloseKey(handle);
+    return true;
+}
 }
 namespace lhdc {
 void verify_driver_payload(const std::filesystem::path& staged_sys,const wchar_t* service) {
@@ -61,7 +68,16 @@ void ensure_kernel_service(const wchar_t* service,const wchar_t* display,const s
     }
     CloseServiceHandle(manager);
     // The service is already there: the install only has to update it.
-    if (error==ERROR_SERVICE_EXISTS) return;
+    if (error==ERROR_SERVICE_EXISTS) {
+        // A service that is pending deletion has no registry key left: the
+        // reconfiguration of a superseded driver package removed it at the last
+        // boot and the name stays occupied in the service control manager until
+        // every handle to it is closed. That state cannot be repaired from the
+        // installer, only a reboot clears it.
+        if (!service_key_exists(service)) throw std::runtime_error("Driver service "+narrow(service)+
+            " is pending deletion and its service key is gone; reboot Windows and run the deployment again");
+        return;
+    }
     throw std::runtime_error("Driver service "+narrow(service)+" could not be registered, Win32="+std::to_string(error));
 }
 }

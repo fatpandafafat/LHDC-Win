@@ -15,6 +15,7 @@
 #include "host/json.hpp"
 #include "signature.hpp"
 #include "driver_payload.hpp"
+#include "driver_store.hpp"
 
 namespace {
 constexpr wchar_t standard_inf[]=L"microsoft_bluetooth_a2dp_src.inf";
@@ -249,6 +250,11 @@ int bind(const wchar_t* instance,const std::filesystem::path& supplied,const std
         if (!SetupCopyOEMInfW(inf.c_str(),inf.parent_path().c_str(),SPOST_PATH,0,published,MAX_PATH,nullptr,nullptr)) win_error("Driver Store staging");
         std::cout << "{\"event\":\"driver_staged\",\"published_inf\":" << lhdc::json_string(utf8(published)) << "}\n";
         inf=published;
+        // A superseded package of this project would make setupapi mark the
+        // service for reconfiguration. That reconfiguration runs at the next
+        // boot, removes the service key and leaves the service name occupied,
+        // which blocks every later install of the transport.
+        lhdc::remove_superseded_packages(L"lhdc-transport",inf.filename().c_str());
         // The service key is not part of the driver package: Windows removes it
         // when the package is replaced or when the device is handed back to the
         // inbox driver, and the install then fails with ERROR_FILE_NOT_FOUND.
