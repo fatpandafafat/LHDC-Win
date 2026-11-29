@@ -52,7 +52,7 @@ void ensure_kernel_service(const wchar_t* service,const wchar_t* display,const s
     SC_HANDLE manager=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CREATE_SERVICE);
     if (!manager) throw std::runtime_error("Open service control manager failed, Win32="+std::to_string(GetLastError()));
     SC_HANDLE handle=CreateServiceW(manager,service,display,SERVICE_ALL_ACCESS,SERVICE_KERNEL_DRIVER,
-        SERVICE_DEMAND_START,SERVICE_ERROR_NORMAL,image.c_str(),nullptr,nullptr,nullptr,nullptr);
+        SERVICE_DEMAND_START,SERVICE_ERROR_NORMAL,image.c_str(),nullptr,nullptr,nullptr,nullptr,nullptr);
     const auto error=GetLastError();
     if (handle) {
         CloseServiceHandle(handle);
