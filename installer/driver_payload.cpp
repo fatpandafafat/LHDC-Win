@@ -47,4 +47,21 @@ void verify_driver_payload(const std::filesystem::path& staged_sys,const wchar_t
         " differs from the staged payload; the driver package was published earlier with the same INF, "
         "so the rebuilt driver was not installed. Bump the INF DriverVer and deploy again.");
 }
+void ensure_kernel_service(const wchar_t* service,const wchar_t* display,const std::filesystem::path& image) {
+    if (!std::filesystem::is_regular_file(image)) throw std::runtime_error("Driver image is missing: "+narrow(image.wstring()));
+    SC_HANDLE manager=OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CREATE_SERVICE);
+    if (!manager) throw std::runtime_error("Open service control manager failed, Win32="+std::to_string(GetLastError()));
+    SC_HANDLE handle=CreateServiceW(manager,service,display,SERVICE_ALL_ACCESS,SERVICE_KERNEL_DRIVER,
+        SERVICE_DEMAND_START,SERVICE_ERROR_NORMAL,image.c_str(),nullptr,nullptr,nullptr,nullptr);
+    const auto error=GetLastError();
+    if (handle) {
+        CloseServiceHandle(handle);
+        CloseServiceHandle(manager);
+        return;
+    }
+    CloseServiceHandle(manager);
+    // The service is already there: the install only has to update it.
+    if (error==ERROR_SERVICE_EXISTS) return;
+    throw std::runtime_error("Driver service "+narrow(service)+" could not be registered, Win32="+std::to_string(error));
+}
 }

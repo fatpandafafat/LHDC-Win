@@ -81,7 +81,11 @@ public:
         DWORD size=0;
         DEVPROPTYPE type=0;
         if (!SetupDiGetDevicePropertyW(set_,&data_,&key,&type,nullptr,0,&size,0)) {
-            if (GetLastError()!=ERROR_INSUFFICIENT_BUFFER) win_error("Target property size");
+            const auto error=GetLastError();
+            // A device that was never bound to a driver has no INF path at
+            // all. That is a state to report, not a reason to stop.
+            if (error==ERROR_NOT_FOUND) return {};
+            if (error!=ERROR_INSUFFICIENT_BUFFER) win_error("Target property size");
         }
         if (type!=DEVPROP_TYPE_STRING) throw std::runtime_error("Unexpected target property type");
         std::vector<wchar_t> value(size/sizeof(wchar_t)+1,L'\0');
@@ -226,7 +230,7 @@ int bind(const wchar_t* instance,const std::filesystem::path& supplied,const std
         // headsets match. Restoring selects the inbox driver explicitly, so
         // none of them has to be converted first.
         const bool inbox=equal(target.property(DEVPKEY_Device_DriverInfPath),standard_inf)
-            || equal(current_service,L"AltA2DP");
+            || equal(current_service,L"AltA2DP") || equal(current_service,L"BthA2dp");
         if (!inbox && !equal(current_service,L"lhdc-transport")) throw std::runtime_error("Restore refused: current driver is not this project's transport or an inbox Bluetooth audio driver");
         target.clear_transport_security();
         target.reset_inbox_access();
@@ -245,6 +249,11 @@ int bind(const wchar_t* instance,const std::filesystem::path& supplied,const std
         if (!SetupCopyOEMInfW(inf.c_str(),inf.parent_path().c_str(),SPOST_PATH,0,published,MAX_PATH,nullptr,nullptr)) win_error("Driver Store staging");
         std::cout << "{\"event\":\"driver_staged\",\"published_inf\":" << lhdc::json_string(utf8(published)) << "}\n";
         inf=published;
+        // The service key is not part of the driver package: Windows removes it
+        // when the package is replaced or when the device is handed back to the
+        // inbox driver, and the install then fails with ERROR_FILE_NOT_FOUND.
+        // Registering it here makes the install work from a clean state.
+        lhdc::ensure_kernel_service(L"lhdc-transport",L"LHDC V5 Bluetooth Audio Transport",staged_dir/L"lhdc-transport.sys");
     }
     auto drivers=target.build_candidates(inf);
     if (drivers.size()!=1) throw std::runtime_error("Expected exactly one compatible driver in the selected INF");

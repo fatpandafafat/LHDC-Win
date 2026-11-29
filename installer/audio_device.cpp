@@ -112,6 +112,10 @@ int wmain(int argc,wchar_t** argv) {
             if (_wcsnicmp(argv[2],L"LHDCWIN\\AUDIO\\",14)!=0) throw std::runtime_error("Expected an LHDC audio child instance");
             const auto inf=std::filesystem::absolute(argv[3]);
             lhdc::verify_package_signature(inf.parent_path(),argv[4],L"lhdc-audio");
+            // The render service is not part of the driver package: Windows
+            // removes the service key when the package is replaced, and the
+            // install then fails with ERROR_FILE_NOT_FOUND.
+            lhdc::ensure_kernel_service(L"lhdc-render",L"LHDC Bluetooth Audio",inf.parent_path()/L"lhdc-audio.sys");
             Device child(argv[2]);
             if (!child.open() || _wcsicmp(child.property(DEVPKEY_Device_Parent).c_str(),lhdc::target_device().instance.c_str())!=0)
                 throw std::runtime_error("Audio child does not belong to the selected headphones");
