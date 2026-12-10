@@ -10,7 +10,7 @@
 namespace lhdc {
 inline constexpr unsigned pcm_queue_duration_ms=120;
 inline constexpr unsigned pcm_preroll_ms=20;
-inline constexpr unsigned pcm_recovery_retained_ms=60;
+inline constexpr unsigned pcm_recovery_retained_ms=30;
 struct PcmReadStats {
     LHDC_PCM_STATE state{};
     QueueStats queue;

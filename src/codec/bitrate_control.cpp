@@ -18,6 +18,9 @@ constexpr std::uint64_t initial_retry_ms=6000,max_retry_ms=60000;
 constexpr double stable_queue_ms=80,pressure_queue_ms=90,urgent_queue_ms=110;
 constexpr double pressure_pending_ms=40,urgent_pending_ms=100;
 constexpr unsigned pressure_sample_count=3;
+// Failures at the soft floor that are further apart than this are unrelated.
+constexpr std::uint64_t floor_window_ms=10000;
+constexpr unsigned floor_hit_limit=3;
 }
 BitrateControl::BitrateControl(Profile ceiling,bool adaptive,std::uint64_t now_ms)
     :last_sample_(now_ms),stable_since_(now_ms),entered_at_(now_ms),next_raise_(now_ms+stable_interval_ms),adaptive_(adaptive) {
@@ -25,15 +28,17 @@ BitrateControl::BitrateControl(Profile ceiling,bool adaptive,std::uint64_t now_m
     // The floor is the higher of the protocol's rate and the share of the
     // chosen rate a stall may cost.
     const auto keep=(ceiling.kbps*keep_percent+99)/100;
-    const auto floor=std::max(floor_kbps,keep);
+    const auto soft=std::max(floor_kbps,keep);
     // The ladder holds every rate the encoder can produce, so the steps
-    // between two rates exist: a ceiling of 1000 has 800 and 900 below it
-    // and a pressure event moves one step down instead of falling to the
-    // bottom.
+    // between two rates exist. The levels between the protocol floor and the
+    // soft floor are kept as well, but a single stall never reaches them:
+    // only repeated failure at the soft floor opens them.
     for (const auto kbps:selectable_bitrates(ceiling.sample_rate))
-        if (kbps>=floor && kbps<=ceiling.kbps) levels_.push_back(kbps);
+        if (kbps>=floor_kbps && kbps<=ceiling.kbps) levels_.push_back(kbps);
     // A ceiling that the encoder table cannot express is still the top step.
     if (levels_.empty()||levels_.back()!=ceiling.kbps) levels_.push_back(ceiling.kbps);
+    for (std::size_t i=0;i<levels_.size();++i)
+        if (levels_[i]>=soft) { soft_floor_=i; break; }
     retry_after_.resize(levels_.size());
     retry_delay_.resize(levels_.size(),initial_retry_ms);
     // The rate the user chose is the level the stream runs at. The ladder only
@@ -66,7 +71,15 @@ std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::
         // keeps the share of the chosen rate a stall may cost, so the stream
         // gives up one step at a time. A single event never costs two steps:
         // the congestion that follows is judged on its own evidence.
-        if (index_>0) --index_;
+        if (index_>soft_floor_) {
+            --index_;
+        } else if (index_>0) {
+            // The soft floor failed again. Count the failures that follow one
+            // another closely; the third one opens the levels below it.
+            floor_hits_=now_ms-last_floor_hit_<=floor_window_ms?floor_hits_+1:1;
+            last_floor_hit_=now_ms;
+            if (floor_hits_>=floor_hit_limit) { --index_; floor_hits_=0; }
+        }
         pressure_samples_=0;
         stable_since_=now_ms;
         entered_at_=now_ms;

@@ -130,9 +130,10 @@ int main() {
             const auto deadline=Clock::now()+std::chrono::seconds(1);
             while(!reader.stats().finished) { require(Clock::now()<deadline,"Dropped frame accounting did not finish");std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
             const auto stats=reader.stats();
-            require(stats.discarded_bytes==20160 && stats.discarded_frames==3360,"PCM gaps account for removed source frames, not elapsed polling time");
+            // At 130 ms the queue trims to 30 ms, removing 4800 source frames.
+            require(stats.discarded_bytes==28800 && stats.discarded_frames==4800,"PCM gaps account for removed source frames, not elapsed polling time");
             std::vector<std::uint8_t> block(2880);std::uint64_t discarded=0;
-            require(reader.pop(block,&discarded) && discarded==3360,"Each consumed block carries its corresponding PCM discontinuity");
+            require(reader.pop(block,&discarded) && discarded==4800,"Each consumed block carries its corresponding PCM discontinuity");
         }
         for(const bool overflow:{false,true}) {
             unsigned reads=0,resets=0;

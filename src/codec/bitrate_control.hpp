@@ -13,6 +13,11 @@ private:
     std::vector<std::uint32_t> levels_;
     std::vector<std::uint64_t> retry_after_,retry_delay_;
     std::size_t index_=0;
+    // Index of the lowest level a single stall may reach. Persistent failure at
+    // that level opens the levels below it, down to the protocol floor.
+    std::size_t soft_floor_=0;
+    unsigned floor_hits_=0;
+    std::uint64_t last_floor_hit_=0;
     std::uint64_t last_sample_,stable_since_,entered_at_,next_raise_,last_dropped_=0;
     unsigned pressure_samples_=0;
     double max_pending_ms_=0;

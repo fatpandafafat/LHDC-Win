@@ -67,6 +67,11 @@ int main() {
         require(sends.observe(30450,100,0,150)==900 && sends.observe(30500,100,0,0)==800,"A severe send delay lowers one level");
         require(sends.observe(30600,100,0,150)==700,"Persistent severe congestion reaches the floor of the chosen rate");
         require(sends.observe(30700,100,0,150)==700,"The floor keeps the share of the chosen rate");
+        lhdc::BitrateControl deep({48000,24,1000},true);
+        require(deep.observe(30100,190,0,0)==900 && deep.observe(30200,190,0,0)==800 && deep.observe(30300,190,0,0)==700,"A stall walks down to the soft floor one level at a time");
+        require(deep.observe(30400,190,0,0)==700 && deep.observe(30500,190,0,0)==700,"Two failures at the soft floor stay there");
+        require(deep.observe(30600,190,0,0)==600,"The third close failure at the soft floor opens the level below it");
+        require(deep.observe(30700,190,0,0)==600 && deep.observe(30800,190,0,0)==600 && deep.observe(30900,190,0,0)==500,"Persistent congestion keeps descending toward the protocol floor");
         lhdc::BitrateControl severe({48000,24,1000},true);
         require(severe.observe(30100,115,0,0)==900,"Severe PCM backlog lowers one level before reaching the 120ms queue limit");
         lhdc::BitrateControl loss({48000,24,1000},true);
