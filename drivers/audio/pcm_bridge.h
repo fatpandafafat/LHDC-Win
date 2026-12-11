@@ -11,10 +11,13 @@ public:
 private:
     // Retain 200 ms of stereo PCM even at 192 kHz / 24 bit.
     static constexpr ULONG capacity=192000*2*3/5;
+    static constexpr ULONG max_read_bytes=16384;
     KSPIN_LOCK lock_{};
     LHDC_PCM_STATE state_{};
     ULONG read_{},used_{},limit_{};
     bool protected_{};
     BYTE data_[capacity]{};
+    volatile LONG read_buffer_in_use_{};
+    BYTE read_buffer_[max_read_bytes]{};
 };
 NTSTATUS PropertyHandler_LhdcPcm(PPCPROPERTY_REQUEST request);
