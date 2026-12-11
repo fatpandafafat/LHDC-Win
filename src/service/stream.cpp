@@ -225,10 +225,13 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
     const auto saved_mtu=RegSetKeyValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\LHDC-Win",L"PeerMediaMtu",REG_DWORD,&media_mtu,sizeof(media_mtu));
     if(saved_mtu!=ERROR_SUCCESS) throw WindowsError("Media MTU cache write",saved_mtu);
     auto adaptive=adaptive_bitrate_enabled();
-    BitrateControl bitrate_control(profile,adaptive,clock_ms());
+    // The encoder fills this much of each packet; the controller uses it to
+    // tell which bitrate steps change the packet rate.
+    const auto payload_mtu=static_cast<std::uint32_t>(media_mtu-media_header_bytes);
+    BitrateControl bitrate_control(profile,adaptive,clock_ms(),payload_mtu);
     auto encoding_profile=profile;
     encoding_profile.kbps=bitrate_control.bitrate();
-    Encoder encoder(encoding_profile,session.media_info().OutMtu-media_header_bytes);
+    Encoder encoder(encoding_profile,payload_mtu);
     Packetizer packetizer(session.media_info().OutMtu,encoder.block_samples());
     const std::size_t byte_rate=static_cast<std::size_t>(profile.sample_rate)*2*(profile.bits/8);
     const auto preroll_bytes=byte_rate*pcm_preroll_ms/1000;
@@ -282,7 +285,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
     };
     started=pace_origin(); auto report=std::chrono::steady_clock::now();
     std::vector<std::uint8_t> block(encoder.block_bytes());
-    bitrate_control=BitrateControl(profile,adaptive,clock_ms());
+    bitrate_control=BitrateControl(profile,adaptive,clock_ms(),payload_mtu);
     publish_active_bitrate(encoder.bitrate());
     publish_active_ceiling(profile.kbps);
     publish_active_format(profile.sample_rate,profile.bits);
@@ -371,7 +374,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
                 const auto selected=follow_pcm(requested,state.SampleRate,state.Bits,state.FloatingPoint!=0);
                 if (!session.supports_bitrate(selected)) break;
                 adaptive=requested_adaptive;
-                bitrate_control=BitrateControl(selected,adaptive,clock_ms());
+                bitrate_control=BitrateControl(selected,adaptive,clock_ms(),payload_mtu);
                 profile=selected; quality=requested;
                 publish_active_ceiling(profile.kbps);
                 std::osyncstream(std::cout)<<"{\"event\":\"codec_bitrate_settings\",\"ceiling_kbps\":"<<profile.kbps

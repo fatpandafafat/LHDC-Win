@@ -124,6 +124,23 @@ int main() {
         lhdc::BitrateControl targeted_steps({48000,24,800},true);
         require(targeted_steps.bitrate()==800,"An 800 kbps ceiling starts at 800");
         require(targeted_steps.observe(8100,190,0,0)==700 && targeted_steps.observe(8200,190,0,0)==600,"The ladder holds a step between every two rates and stops at the share of the chosen rate");
+        // With the 665 byte payload of a 679 byte media MTU, 500 kbps packs two
+        // frames per packet and 600 kbps and above only one, so leaving 700
+        // for 600 relieves nothing on the air.
+        lhdc::BitrateControl tiers({48000,24,1000},true,0,665);
+        require(tiers.observe(8100,190,0,0)==900 && tiers.observe(8200,190,0,0)==800 && tiers.observe(8300,190,0,0)==700,"A packet-aware ladder still walks down to the soft floor one level at a time");
+        require(tiers.observe(8400,190,0,0)==700 && tiers.observe(8500,190,0,0)==700,"Two failures at the soft floor stay there");
+        require(tiers.observe(8600,190,0,0)==500,"The floor gives way to the highest rate that sends fewer packets");
+        require(tiers.observe(23700,60,0,0)==500,"The skipped level stays blocked during its delay");
+        require(tiers.observe(38600,60,0,0)==600,"A long clean run probes the level that doubles the packet rate");
+        require(tiers.observe(38700,60,0,45)==500,"A probe goes back at the first send backlog, before the PCM queue fills");
+        require(tiers.observe(68600,60,0,0)==500,"A failed probe of the costlier level backs off");
+        require(tiers.observe(68700,60,0,0)==600,"The costlier level is probed again after its delay");
+        require(tiers.observe(71800,60,0,0)==700,"Levels that send as many packets climb every few seconds");
+        lhdc::BitrateControl tier_floor({48000,24,800},true,0,665);
+        require(tier_floor.observe(8100,190,0,0)==700 && tier_floor.observe(8200,190,0,0)==600,"An 800 kbps ceiling stops at its soft floor");
+        require(tier_floor.observe(23300,60,0,0)==700,"The soft floor climbs back when the link is clean");
+        require(tier_floor.observe(23400,190,0,0)==600,"A failed probe returns to the level it came from");
         const auto targeted_follow=lhdc::follow_pcm({48000,24,600},44100,24,false);
         require(targeted_follow.sample_rate==44100&&targeted_follow.kbps==600,"A targeted rate follows the PCM sample rate");
         {
