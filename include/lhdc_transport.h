@@ -72,7 +72,7 @@ typedef struct LHDC_INFO {
     ULONG PendingRequests;
     ULONG CancelledRequests;
     /* Diagnostics for the media path. AclMode is the Bluetooth link mode
-       read when the channel opened; MaxBrbLatencyUs is the slowest observed
+       last read in the background while WPP tracing is enabled; MaxBrbLatencyUs is the slowest observed
        submission-to-completion time of a media BRB, LastBrbLatencyUs the
        most recent one and BrbCompletions counts the completed transfers.
        InflightBrbs is the driver-side concurrency limit in force. */

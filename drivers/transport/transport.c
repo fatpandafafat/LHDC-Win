@@ -26,6 +26,7 @@ struct DEVICE_CONTEXT {
     WDFSPINLOCK Lock;
     WDFWAITLOCK CloseLock;
     WDFWORKITEM DisconnectWork;
+    WDFWORKITEM AclModeWork;
     BTH_PROFILE_DRIVER_INTERFACE Profile;
     CHANNEL_CONTEXT Channels[LHDC_CHANNEL_COUNT];
     BOOLEAN Ready;
@@ -58,6 +59,7 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL RouteControl;
 EVT_WDF_IO_QUEUE_IO_STOP IoStop;
 EVT_WDF_REQUEST_COMPLETION_ROUTINE BrbComplete;
 EVT_WDF_WORKITEM DisconnectWorker;
+EVT_WDF_WORKITEM AclModeWorker;
 
 static NTSTATUS SendBrbSync(DEVICE_CONTEXT* ctx, PBRB brb, ULONG size)
 {
@@ -224,6 +226,19 @@ static VOID IndicationCallback(PVOID context, INDICATION_CODE indication, PINDIC
     default: break;
     }
 }
+VOID AclModeWorker(WDFWORKITEM work)
+{
+    // Runs outside the media queue. The queue serializes its callbacks, so a
+    // synchronous BRB issued there held every media send behind it for as
+    // long as the Bluetooth stack took to answer (up to the 5 s timeout).
+    DEVICE_CONTEXT* ctx = GetDeviceContext(WdfWorkItemGetParentObject(work));
+    CHANNEL_CONTEXT* slot = &ctx->Channels[LHDC_CHANNEL_MEDIA - 1];
+    BOOLEAN active;
+    WdfSpinLockAcquire(ctx->Lock);
+    active = ctx->Ready && !ctx->SessionClosing && slot->Info.Connected;
+    WdfSpinLockRelease(ctx->Lock);
+    if (active) QueryAclMode(slot);
+}
 VOID DisconnectWorker(WDFWORKITEM work)
 {
     DEVICE_CONTEXT* ctx = GetDeviceContext(WdfWorkItemGetParentObject(work));
@@ -309,6 +324,10 @@ NTSTATUS DeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
     work.AutomaticSerialization = FALSE;
     status = WdfWorkItemCreate(&work, &attributes, &ctx->DisconnectWork);
     if (!NT_SUCCESS(status)) return status;
+    WDF_WORKITEM_CONFIG_INIT(&work, AclModeWorker);
+    work.AutomaticSerialization = FALSE;
+    status = WdfWorkItemCreate(&work, &attributes, &ctx->AclModeWork);
+    if (!NT_SUCCESS(status)) return status;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queue, WdfIoQueueDispatchParallel);
     queue.EvtIoDeviceControl = RouteControl;
     queue.EvtIoStop = IoStop;
@@ -391,6 +410,7 @@ NTSTATUS ReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
     PurgeQueues(ctx);
     status = CloseAllChannels(ctx);
     WdfWorkItemFlush(ctx->DisconnectWork);
+    WdfWorkItemFlush(ctx->AclModeWork);
     WdfWaitLockAcquire(ctx->CloseLock, NULL);
     if (ctx->Profile.Interface.InterfaceDereference != NULL) {
         ctx->Profile.Interface.InterfaceDereference(ctx->Profile.Interface.Context);
@@ -428,6 +448,7 @@ NTSTATUS D0Exit(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
     WdfSpinLockRelease(ctx->Lock);
     status = CloseAllChannels(ctx);
     WdfWorkItemFlush(ctx->DisconnectWork);
+    WdfWorkItemFlush(ctx->AclModeWork);
     return status;
 }
 VOID FileCreate(WDFDEVICE device, WDFREQUEST request, WDFFILEOBJECT file)
@@ -582,10 +603,14 @@ VOID IoControl(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_t inLe
         status = WdfRequestRetrieveOutputBuffer(request, sizeof(*info), (PVOID*)&info, NULL);
         if (!NT_SUCCESS(status)) goto fail;
         WdfSpinLockAcquire(ctx->Lock); *info = slot->Info; WdfSpinLockRelease(ctx->Lock);
-        // The link mode is captured after the media channel is open. Querying
-        // it here would send a synchronous Bluetooth request from the media
-        // queue and occupy one of the in-flight transfer slots.
-        if (info->ChannelId == LHDC_CHANNEL_MEDIA && info->Connected) QueryAclMode(slot);
+        // Refresh the link mode in the background while tracing is enabled.
+        // This reply carries the previous reading. Querying inline would send
+        // a synchronous Bluetooth request from the serialized media queue and
+        // stall every media send behind it. Enqueueing an already queued work
+        // item does nothing, so frequent polls do not pile up requests.
+        if (info->ChannelId == LHDC_CHANNEL_MEDIA && info->Connected &&
+            WPP_LEVEL_FLAGS_ENABLED(TRACE_LEVEL_INFORMATION, TRACE_TRANSPORT))
+            WdfWorkItemEnqueue(ctx->AclModeWork);
         WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*info));
         return;
     }
