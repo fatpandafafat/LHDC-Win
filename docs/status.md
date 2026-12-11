@@ -1,5 +1,26 @@
 # 验证状态
 
+## 0.8.8-r21：媒体队列不再被链路模式查询阻塞、PCM 读取免分配（含 r20 全部改动，尚未实机听感确认）
+
+2026-12-10。r20 只生成过本地测试包，没有打 tag 也没有发布；r21 是 r20 之后第一个发布的组件，包含上面 r20 一节的降档与 PCM 留存改动。
+
+### 问题
+
+- 传输驱动：开启 WPP 跟踪时，服务每次上报进度都会对媒体通道发 `IOCTL_LHDC_QUERY_INFO`，驱动在媒体队列回调里同步发送 `BRB_ACL_GET_MODE`。媒体队列的回调是串行的（`WdfSynchronizationScopeQueue`），这一次同步请求期间所有媒体发送都排在后面，最长到 5 秒超时；旁边的注释写的是「不在这里查询」，与代码不符。跟踪开启时采到的 BRB 延迟因此偏高。
+- 音频驱动：每次 `LHDC_PCM_READ`（约每 20 ms 一次）都从非分页池分配再释放一块 16 KB 缓冲。
+
+### 改法
+
+- `drivers/transport/transport.c`：链路模式查询移到独立的 work item（`AclModeWorker`），仅在跟踪开启且媒体通道已连接时入队；已入队时再次入队不会叠加。`QUERY_INFO` 返回上一次读到的值。`ReleaseHardware` 与 `D0Exit` 在释放蓝牙接口前 flush 该 work item。
+- `drivers/audio/pcm_bridge.{h,cpp}`：读取使用预分配的暂存缓冲（`InterlockedCompareExchange` 独占，并发读取时才回退到池分配）；环形缓冲回绕改用减法，跳过长度为 0 的第二段拷贝。
+- `include/lhdc_transport.h`：`AclMode` 字段注释改为「跟踪开启时在后台读取的最近值」。ABI 不变。
+- `DriverVer`：传输 0.8.8.18 → 0.8.8.19，音频 0.8.8.11 → 0.8.8.12。
+
+### 验证
+
+- 两个驱动 Release 构建通过（/W4 /WX），INF 验证与目录生成通过；传输驱动的 WDK 代码分析（`-Analyze`）无告警。
+- 尚未部署到耳机、尚未确认听感。建议开启跟踪播放一次，确认 `brb_max_latency_us` 不再出现与进度上报同步的尖峰。
+
 ## 0.8.8-r20：自适应降档可越过 70% 地板、拥塞恢复少留 PCM（本地测试包已构建，尚未实机听感确认）
 
 OPPO Enco X4，Intel 蓝牙适配器，2026-12-10。
