@@ -119,30 +119,51 @@ static VOID QueryAclMode(CHANNEL_CONTEXT* slot)
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_TRANSPORT,
         "MEDIA ACL mode=%u status=%!STATUS! bt=0x%08x", brb.AclMode, status, brb.Hdr.Status);
 }
+static BOOLEAN ReadSettingDword(PCWSTR value, ULONG* result)
+{
+    // Settings live under HKLM\SOFTWARE\LHDC-Win. A missing key, a missing
+    // value or a value of the wrong type leaves the caller's default.
+    UNICODE_STRING path,name;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE key;
+    union { KEY_VALUE_PARTIAL_INFORMATION info; BYTE raw[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION,Data)+sizeof(ULONG)]; } buffer;
+    ULONG size=0;
+    NTSTATUS status;
+    PAGED_CODE();
+    RtlInitUnicodeString(&path,L"\\Registry\\Machine\\SOFTWARE\\LHDC-Win");
+    InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+    status=ZwOpenKey(&key,KEY_QUERY_VALUE,&attributes);
+    if (!NT_SUCCESS(status)) return FALSE;
+    RtlInitUnicodeString(&name,value);
+    status=ZwQueryValueKey(key,&name,KeyValuePartialInformation,buffer.raw,sizeof(buffer.raw),&size);
+    ZwClose(key);
+    if (!NT_SUCCESS(status)) return FALSE;
+    if (buffer.info.Type!=REG_DWORD || buffer.info.DataLength!=sizeof(ULONG)) return FALSE;
+    RtlCopyMemory(result,buffer.info.Data,sizeof(*result));
+    return TRUE;
+}
 static ULONG ReadInflightBrbs(void)
 {
     // The concurrency limit is fixed when the queue is created, so the value
     // is read once per device start. An invalid or missing value keeps the
     // shipped default.
-    UNICODE_STRING path,name;
-    OBJECT_ATTRIBUTES attributes;
-    HANDLE key;
-    union { KEY_VALUE_PARTIAL_INFORMATION info; BYTE raw[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION,Data)+sizeof(ULONG)]; } buffer;
     ULONG configured=LHDC_TRANSPORT_INFLIGHT_DEFAULT;
-    ULONG size=0;
-    RtlInitUnicodeString(&path,L"\\Registry\\Machine\\SOFTWARE\\LHDC-Win");
-    InitializeObjectAttributes(&attributes,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
-    auto status=ZwOpenKey(&key,KEY_QUERY_VALUE,&attributes);
-    if (status==STATUS_OBJECT_NAME_NOT_FOUND || status==STATUS_OBJECT_PATH_NOT_FOUND) return configured;
-    if (!NT_SUCCESS(status)) return configured;
-    RtlInitUnicodeString(&name,LHDC_TRANSPORT_INFLIGHT_REGISTRY);
-    status=ZwQueryValueKey(key,&name,KeyValuePartialInformation,buffer.raw,sizeof(buffer.raw),&size);
-    ZwClose(key);
-    if (!NT_SUCCESS(status)) return configured;
-    if (buffer.info.Type!=REG_DWORD || buffer.info.DataLength!=sizeof(ULONG)) return configured;
-    RtlCopyMemory(&configured,buffer.info.Data,sizeof(configured));
+    if (!ReadSettingDword(LHDC_TRANSPORT_INFLIGHT_REGISTRY,&configured)) return LHDC_TRANSPORT_INFLIGHT_DEFAULT;
     if (configured<1 || configured>LHDC_TRANSPORT_INFLIGHT_MAX) return LHDC_TRANSPORT_INFLIGHT_DEFAULT;
     return configured;
+}
+static USHORT ReadRequiredOutMtu(void)
+{
+    // MTU experiment, off by default. The headset states the largest media
+    // SDU it accepts in its own L2CAP configuration request (679 B on the
+    // Enco X4); the opener cannot raise it. With this value set, the driver
+    // refuses a remote MTU below it, which makes the remote either propose a
+    // larger value or fail the open. Read at every media open so the
+    // experiment can be undone by deleting the value, without a reboot.
+    ULONG configured=0;
+    if (!ReadSettingDword(LHDC_TRANSPORT_REQUIRED_OUT_MTU_REGISTRY,&configured)) return 0;
+    if (configured<=L2CAP_MIN_MTU || configured>LHDC_MAX_SDU) return 0;
+    return (USHORT)configured;
 }
 static NTSTATUS CloseChannel(CHANNEL_CONTEXT* slot, L2CAP_CHANNEL_HANDLE expected)
 {
@@ -500,6 +521,10 @@ VOID BrbComplete(WDFREQUEST request, WDFIOTARGET target,
             slot->Handle = open->ChannelHandle;
             slot->Info.InMtu = open->InResults.Params.Mtu;
             slot->Info.OutMtu = open->OutResults.Params.Mtu;
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_TRANSPORT,
+                "OPEN channel=%u in_mtu=%u out_mtu=%u in_flush=%u out_flush=%u",
+                slot->Info.ChannelId, open->InResults.Params.Mtu, open->OutResults.Params.Mtu,
+                open->InResults.Params.FlushTO, open->OutResults.Params.FlushTO);
             remoteGone = slot->DisconnectHandle == open->ChannelHandle;
             slot->Info.Connected = !remoteGone;
             if (remoteGone) status = STATUS_CONNECTION_DISCONNECTED;
@@ -569,6 +594,34 @@ VOID RouteControl(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_t i
         channelId = ((LHDC_SDU_HEADER*)header)->ChannelId;
     } else { status = STATUS_INVALID_DEVICE_REQUEST; goto fail; }
     if (channelId < LHDC_CHANNEL_SIGNAL || channelId > LHDC_CHANNEL_COUNT) { status = STATUS_INVALID_PARAMETER; goto fail; }
+    if (code == IOCTL_LHDC_QUERY_INFO) {
+        // Answer statistics here, on the parallel default queue. Forwarding
+        // them to the channel queue made the copy wait for a free slot: the
+        // media queue presents only InflightBrbs requests and each one stays
+        // presented until its Bluetooth transfer completes, so a query sat
+        // behind every send queued ahead of it (the service saw up to 841 ms),
+        // and on the sequential signal queue it waited behind a pending read.
+        // The reply is a copy of channel state under the spin lock and never
+        // touches the Bluetooth stack.
+        CHANNEL_CONTEXT* slot = &ctx->Channels[channelId - 1];
+        LHDC_INFO* info;
+        BOOLEAN available;
+        WdfSpinLockAcquire(ctx->Lock);
+        available = ctx->Ready && !ctx->SessionClosing;
+        WdfSpinLockRelease(ctx->Lock);
+        if (!available) { status = STATUS_DEVICE_NOT_READY; goto fail; }
+        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*info), (PVOID*)&info, NULL);
+        if (!NT_SUCCESS(status)) goto fail;
+        WdfSpinLockAcquire(ctx->Lock); *info = slot->Info; WdfSpinLockRelease(ctx->Lock);
+        // Refresh the link mode in the background while tracing is enabled.
+        // This reply carries the previous reading. Enqueueing an already
+        // queued work item does nothing, so frequent polls do not pile up.
+        if (info->ChannelId == LHDC_CHANNEL_MEDIA && info->Connected &&
+            WPP_LEVEL_FLAGS_ENABLED(TRACE_LEVEL_INFORMATION, TRACE_TRANSPORT))
+            WdfWorkItemEnqueue(ctx->AclModeWork);
+        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*info));
+        return;
+    }
     RtlZeroMemory(req, sizeof(*req));
     req->Channel = &ctx->Channels[channelId - 1];
     req->Ioctl = code;
@@ -597,23 +650,8 @@ VOID IoControl(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_t inLe
     status = WdfRequestRetrieveInputBuffer(request, sizeof(*header), (PVOID*)&header, NULL);
     if (!NT_SUCCESS(status)) goto fail;
     if (header->Version != LHDC_ABI_VERSION || header->Size != inLength) { status = STATUS_INVALID_PARAMETER; goto fail; }
-    if (code == IOCTL_LHDC_QUERY_INFO) {
-        LHDC_INFO* info;
-        if (inLength != sizeof(LHDC_CHANNEL_INPUT)) { status = STATUS_INVALID_PARAMETER; goto fail; }
-        status = WdfRequestRetrieveOutputBuffer(request, sizeof(*info), (PVOID*)&info, NULL);
-        if (!NT_SUCCESS(status)) goto fail;
-        WdfSpinLockAcquire(ctx->Lock); *info = slot->Info; WdfSpinLockRelease(ctx->Lock);
-        // Refresh the link mode in the background while tracing is enabled.
-        // This reply carries the previous reading. Querying inline would send
-        // a synchronous Bluetooth request from the serialized media queue and
-        // stall every media send behind it. Enqueueing an already queued work
-        // item does nothing, so frequent polls do not pile up requests.
-        if (info->ChannelId == LHDC_CHANNEL_MEDIA && info->Connected &&
-            WPP_LEVEL_FLAGS_ENABLED(TRACE_LEVEL_INFORMATION, TRACE_TRANSPORT))
-            WdfWorkItemEnqueue(ctx->AclModeWork);
-        WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(*info));
-        return;
-    }
+    // IOCTL_LHDC_QUERY_INFO is answered in RouteControl and never reaches
+    // the channel queues.
     if (code == IOCTL_LHDC_CLOSE) {
         if (inLength != sizeof(LHDC_CHANNEL_INPUT)) { status = STATUS_INVALID_PARAMETER; goto fail; }
         WdfSpinLockAcquire(ctx->Lock);
@@ -655,6 +693,14 @@ VOID IoControl(WDFQUEUE queue, WDFREQUEST request, size_t outLength, size_t inLe
         open->ConfigOut.Mtu.Max = LHDC_MAX_SDU;
         open->ConfigIn.Flags = CFG_MTU;
         open->ConfigIn.Mtu = open->ConfigOut.Mtu;
+        if (slot->Info.ChannelId == LHDC_CHANNEL_MEDIA) {
+            const USHORT required = ReadRequiredOutMtu();
+            if (required != 0) {
+                open->ConfigIn.Mtu.Min = required;
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_TRANSPORT,
+                    "MEDIA open requires remote MTU >= %u (experiment)", required);
+            }
+        }
         open->CallbackFlags = CALLBACK_DISCONNECT;
         open->Callback = IndicationCallback;
         open->CallbackContext = slot;

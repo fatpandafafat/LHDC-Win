@@ -23,6 +23,10 @@
 #define LHDC_TRANSPORT_INFLIGHT_DEFAULT 4u
 #define LHDC_TRANSPORT_INFLIGHT_MAX 64u
 #define LHDC_TRANSPORT_INFLIGHT_REGISTRY L"MediaInflightBrbs"
+/* Experiment only, absent by default. A DWORD here makes the driver refuse a
+   remote media MTU below it, to test whether the headset can be talked into
+   a larger one. Read at every media open. */
+#define LHDC_TRANSPORT_REQUIRED_OUT_MTU_REGISTRY L"MediaRequiredOutMtu"
 #define LHDC_CHANNEL_SIGNAL 1u
 #define LHDC_CHANNEL_MEDIA 2u
 #define LHDC_CHANNEL_AVRCP 3u

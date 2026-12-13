@@ -22,6 +22,10 @@
 #include <iostream>
 #include <thread>
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <stop_token>
 #include <shlobj.h>
 #include <userenv.h>
 #include <wtsapi32.h>
@@ -162,6 +166,96 @@ bool run_as_user(const wchar_t* argument) {
     }
     return code==0;
 }
+// Work the media loop used to do inline once a second while it streams.
+//
+// The media thread encodes and submits a packet about every 5 ms from 600
+// kbps up. Anything else it waits on delays the next submission, and once the
+// delay passes the depth of the PCM queue the reader trims audio. Three jobs
+// ran on it in the report step:
+//
+// - The driver statistics query. The transport driver forwarded it into the
+//   media queue, which presents at most four requests; with four transfers in
+//   flight the query waited behind every send queued ahead of it. Field logs
+//   show the report step taking up to 841 ms in congested sessions.
+// - The spatial audio policy, a COM walk of the endpoint property store
+//   (up to 14 ms).
+// - Three registry reads for the requested profile, adaptive mode and
+//   capability revision.
+//
+// This thread does all three and publishes the latest results. The media
+// thread only copies a snapshot under a short lock.
+class StreamHousekeeping {
+public:
+    struct Snapshot {
+        Profile requested{};
+        bool adaptive=false;
+        std::uint32_t revision=0;
+        // A settings read that failed. The media thread rethrows it, so a
+        // broken profile ends the session exactly as it did inline.
+        std::exception_ptr settings_error;
+        LHDC_INFO link{};
+        bool link_known=false;
+        std::int64_t max_link_query_us=0,max_spatial_us=0,max_settings_us=0;
+    };
+    StreamHousekeeping(MediaSession& session,Profile requested,bool adaptive,std::uint32_t revision):session_(session) {
+        latest_.requested=requested;latest_.adaptive=adaptive;latest_.revision=revision;
+        worker_=std::jthread([this](std::stop_token stop){ run(stop); });
+    }
+    ~StreamHousekeeping() { stop(); }
+    StreamHousekeeping(const StreamHousekeeping&)=delete;
+    StreamHousekeeping& operator=(const StreamHousekeeping&)=delete;
+    void stop() {
+        if(!worker_.joinable()) return;
+        worker_.request_stop();
+        wake_.notify_all();
+        worker_.join();
+    }
+    Snapshot snapshot() const { std::lock_guard lock(mutex_); return latest_; }
+private:
+    void run(std::stop_token stop) {
+        // The spatial policy is a COM call, so this thread needs an apartment.
+        std::optional<ComApartment> apartment;
+        try { apartment.emplace(COINIT_MULTITHREADED); } catch(const std::exception&) {}
+        auto next_spatial=std::chrono::steady_clock::now();
+        while(!stop.stop_requested()) {
+            const auto settings_started=std::chrono::steady_clock::now();
+            Profile requested{};bool adaptive=false;std::uint32_t revision=0;std::exception_ptr error;
+            try { requested=service_profile();adaptive=adaptive_bitrate_enabled();revision=capability_revision(); }
+            catch(...) { error=std::current_exception(); }
+            const auto settings_us=elapsed(settings_started);
+            const auto link_started=std::chrono::steady_clock::now();
+            LHDC_INFO link{};bool link_known=false;
+            try { link=session_.channel_info();link_known=true; } catch(const std::exception&) {}
+            const auto link_us=elapsed(link_started);
+            std::int64_t spatial_us=0;
+            if(apartment && std::chrono::steady_clock::now()>=next_spatial) {
+                next_spatial=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+                const auto spatial_started=std::chrono::steady_clock::now();
+                apply_spatial_policy();
+                spatial_us=elapsed(spatial_started);
+            }
+            {
+                std::lock_guard lock(mutex_);
+                if(error) latest_.settings_error=error;
+                else { latest_.requested=requested;latest_.adaptive=adaptive;latest_.revision=revision; }
+                latest_.link=link;latest_.link_known=link_known;
+                latest_.max_settings_us=std::max(latest_.max_settings_us,settings_us);
+                latest_.max_link_query_us=std::max(latest_.max_link_query_us,link_us);
+                latest_.max_spatial_us=std::max(latest_.max_spatial_us,spatial_us);
+            }
+            std::unique_lock lock(mutex_);
+            wake_.wait_for(lock,stop,std::chrono::seconds(1),[]{ return false; });
+        }
+    }
+    static std::int64_t elapsed(std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
+    }
+    MediaSession& session_;
+    mutable std::mutex mutex_;
+    std::condition_variable_any wake_;
+    Snapshot latest_;
+    std::jthread worker_;
+};
 // A stream that the link dropped leaves the media playing on another device.
 // The pause runs on its own thread so the service keeps watching the link.
 void pause_media_on_disconnect() {
@@ -295,7 +389,10 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
         << ",\"input_sample_rate\":" << state.SampleRate << ",\"input_bits\":" << state.Bits << ",\"input_float\":" << (state.FloatingPoint?"true":"false")
         << ",\"media_send_window\":" << LHDC_MEDIA_SEND_WINDOW << ",\"resampling\":false}" << std::endl;
     ProgressLog progress(std::cout);
-    auto next_spatial_policy=std::chrono::steady_clock::now();
+    StreamHousekeeping housekeeping(session,quality,adaptive,revision);
+    // Session maxima hide when a stall happened; these reset every report so
+    // a recovery can be matched to the second it occurred in.
+    std::int64_t window_send_us=0,window_pending_age_us=0;
     while (!stopped(stop)) {
         if(std::chrono::steady_clock::now()>=next_hfp_check) {
             // The watcher polls the call state on its own thread, so reading it
@@ -347,6 +444,8 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
         max_io_wait_us=std::max(max_io_wait_us,timing.wait_us);
         max_completion_us=std::max(max_completion_us,timing.completion_us);
         max_pending_age_us=std::max(max_pending_age_us,timing.pending_age_us);
+        window_send_us=std::max(window_send_us,send_us);
+        window_pending_age_us=std::max(window_pending_age_us,timing.pending_age_us);
         constexpr std::int64_t send_stall_warning_us=100000;
         if(send_us>=send_stall_warning_us) {
             ++send_stalls;
@@ -358,13 +457,14 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
         frames+=packet.frames; ++packets; bytes+=sdu.size();
         if (std::chrono::steady_clock::now()-report>=std::chrono::seconds(1)) {
             const auto report_started=std::chrono::steady_clock::now();
-            if (std::chrono::steady_clock::now()>=next_spatial_policy) {
-                next_spatial_policy=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-                apply_spatial_policy();
-            }
-            const auto requested=service_profile();
-            if (requested.sample_rate!=quality.sample_rate || requested.bits!=quality.bits || revision!=capability_revision()) break;
-            const auto requested_adaptive=adaptive_bitrate_enabled();
+            // Settings, link statistics and the spatial policy come from the
+            // housekeeping thread; nothing here waits on the driver, COM or
+            // the registry.
+            const auto house=housekeeping.snapshot();
+            if(house.settings_error) std::rethrow_exception(house.settings_error);
+            const auto requested=house.requested;
+            if (requested.sample_rate!=quality.sample_rate || requested.bits!=quality.bits || revision!=house.revision) break;
+            const auto requested_adaptive=house.adaptive;
             if (!same(quality,requested) || requested_adaptive!=adaptive) {
                 if(requested.kbps<quality.kbps && (reader.stats().recoveries()!=0 || send_stalls!=0)) {
                     std::osyncstream(std::cout)<<"{\"event\":\"media_session_restart\",\"reason\":\"lower_ceiling_after_congestion\",\"previous_ceiling_kbps\":"<<quality.kbps
@@ -390,9 +490,9 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
             const auto latency_ms=pipeline_latency_ms(encoder.bitrate(),queue_ms,timing.pending_age_us);
             // Driver-side view of the Bluetooth path: the negotiated link mode,
             // the in-flight transfer limit and how long a transfer really took.
-            LHDC_INFO link{};bool link_known=false;
-            try { link=session.channel_info();link_known=true; }
-            catch (const std::exception&) { link_known=false; }
+            // Read by the housekeeping thread, at most about a second old.
+            const auto& link=house.link;
+            const bool link_known=house.link_known;
             std::ostringstream snapshot;
             snapshot << "{\"event\":\"direct_audio_progress\",\"kbps\":"<<encoder.bitrate()<<",\"packets\":" << packets << ",\"bytes\":" << bytes << ",\"nonzero_blocks\":" << nonzero_blocks
                 << ",\"stream_us\":" << std::chrono::duration_cast<std::chrono::microseconds>(report_started-stream_started_at).count()
@@ -414,8 +514,12 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
                 << ",\"brb_max_latency_us\":" << (link_known?link.MaxBrbLatencyUs:0ull)
                 << ",\"brb_last_latency_us\":" << (link_known?link.LastBrbLatencyUs:0ull)
                 << ",\"brb_completions\":" << (link_known?link.BrbCompletions:0ull)
-                << ",\"max_encode_us\":" << max_encode_us << ",\"max_wait_us\":" << max_wait_us << ",\"max_report_us\":" << max_report_us << ",\"max_profile_us\":" << max_profile_us << ",\"max_state_us\":" << max_state_us << ",\"max_log_us\":" << max_log_us << "}";
+                << ",\"max_encode_us\":" << max_encode_us << ",\"max_wait_us\":" << max_wait_us << ",\"max_report_us\":" << max_report_us << ",\"max_profile_us\":" << max_profile_us << ",\"max_state_us\":" << max_state_us << ",\"max_log_us\":" << max_log_us
+                << ",\"window_send_us\":" << window_send_us << ",\"window_pending_age_us\":" << window_pending_age_us
+                << ",\"max_link_query_us\":" << house.max_link_query_us << ",\"max_spatial_us\":" << house.max_spatial_us
+                << ",\"max_settings_us\":" << house.max_settings_us << ",\"hfp_poll_failures\":" << hfp.poll_failures() << "}";
             progress.submit(snapshot.str());
+            window_send_us=0;window_pending_age_us=0;
             max_log_us=std::max(max_log_us,elapsed_us(log_started));
             max_report_us=std::max(max_report_us,elapsed_us(report_started));
             report=std::chrono::steady_clock::now();
@@ -434,6 +538,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
         }
     }
     reader.stop();
+    housekeeping.stop();
     const auto capture=reader.stats();
     progress.finish();
     const auto finished=session.finish();

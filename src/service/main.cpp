@@ -1,4 +1,5 @@
 #include "stream.hpp"
+#include "async_log.hpp"
 #include "worker.hpp"
 #include "audio/windows_audio.hpp"
 #include "host/json.hpp"
@@ -31,7 +32,11 @@ DWORD run_logged(HANDLE stop,bool supervisor) {
     } catch(const std::exception&) { }
     std::ofstream log(path,std::ios::binary|std::ios::app);
     if(!log) return ERROR_OPEN_FAILED;
-    const auto out=std::cout.rdbuf(log.rdbuf()),err=std::cerr.rdbuf(log.rdbuf());
+    // Every event goes through the writer thread, so no thread that moves
+    // audio waits for the disk. Declared after the file so it drains into it
+    // before the file closes.
+    lhdc::AsyncLogBuffer async(log.rdbuf());
+    const auto out=std::cout.rdbuf(&async),err=std::cerr.rdbuf(&async);
     DWORD result=NO_ERROR;
     try {
         if(supervisor) lhdc::supervise_audio(stop);
