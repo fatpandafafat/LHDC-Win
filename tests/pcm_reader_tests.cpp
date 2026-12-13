@@ -8,7 +8,7 @@ using Clock=std::chrono::steady_clock;
 static void require(bool value,const char* message) { if(!value) throw std::runtime_error(message); }
 class Source {
 public:
-    Source(unsigned rate,unsigned bits):rate_(rate),align_(2*(bits/8)) {
+    Source(unsigned rate,unsigned bits,unsigned seconds=1):rate_(rate),align_(2*(bits/8)),total_(rate*seconds) {
         initial.SampleRate=rate;initial.Bits=bits;initial.Channels=2;initial.BlockAlign=align_;initial.Epoch=1;initial.Running=1;
     }
     LHDC_PCM_STATE initial{};
@@ -25,7 +25,7 @@ public:
         chunk.bytes.resize(static_cast<std::size_t>(frames)*align_);
         for(std::size_t i=0;i<chunk.bytes.size();++i) chunk.bytes[i]=static_cast<std::uint8_t>((cursor_*align_+i)%251);
         cursor_+=frames;
-        chunk.state.Running=produced<rate_;
+        chunk.state.Running=produced<total_;
         chunk.state.ProducedBytes=produced*align_;
         chunk.state.DroppedBytes=dropped_;
         chunk.state.BufferedBytes=static_cast<ULONG>((produced-cursor_)*align_);
@@ -36,9 +36,9 @@ public:
 private:
     std::uint64_t produced_frames() const {
         const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-started_).count();
-        return std::min<std::uint64_t>(rate_,static_cast<std::uint64_t>(ns)*rate_/1000000000);
+        return std::min<std::uint64_t>(total_,static_cast<std::uint64_t>(ns)*rate_/1000000000);
     }
-    unsigned rate_,align_;
+    unsigned rate_,align_,total_;
     Clock::time_point started_=Clock::now();
     std::uint64_t cursor_=0,dropped_=0;
 };
@@ -102,12 +102,13 @@ int main() {
         }
         stalled_sender(48000,24,700,true);
         {
-            Source slow(96000,24);
+            constexpr unsigned seconds=2;
+            Source slow(96000,24,seconds);
             lhdc::PcmReader reader([&](std::size_t bytes){return slow.read(bytes);},[&]{slow.reset();},slow.initial,{96000,24,400});
             wait_preroll(reader,96000,6);
             std::vector<std::uint8_t> block(960*6);
             std::size_t consumed=0;
-            const auto deadline=Clock::now()+std::chrono::seconds(3);
+            const auto deadline=Clock::now()+std::chrono::seconds(2*seconds+1);
             while(Clock::now()<deadline) {
                 if(reader.pop(block)) consumed+=block.size();
                 else if(reader.stats().finished) break;
@@ -117,23 +118,23 @@ int main() {
             require(stats.finished && stats.latency_recoveries>=3,"Sustained slow sends must repeatedly recover latency");
             require(!stats.kernel_dropped_bytes && !slow.resets,"Sustained congestion must keep draining the kernel ring");
             require(stats.queue.high_water<=96000*6*lhdc::pcm_queue_duration_ms/1000,"Sustained congestion must not grow latency without bound");
-            require(consumed+stats.queue.queued+stats.discarded_bytes==96000*6,"Sustained congestion must neither duplicate nor silently lose PCM");
+            require(consumed+stats.queue.queued+stats.discarded_bytes==96000*6*seconds,"Sustained congestion must neither duplicate nor silently lose PCM");
         }
         Source source(48000,24);
         {
             unsigned reads=0;
             lhdc::PcmReader reader([&](std::size_t) {
                 auto state=source.initial;
-                if(++reads<=14) return lhdc::DirectPcmChunk{state,std::vector<std::uint8_t>(2880,1)};
+                if(++reads<=lhdc::pcm_queue_duration_ms/10+2) return lhdc::DirectPcmChunk{state,std::vector<std::uint8_t>(2880,1)};
                 state.Running=0;return lhdc::DirectPcmChunk{state,{}};
             },[]{},source.initial,{48000,24,500});
             const auto deadline=Clock::now()+std::chrono::seconds(1);
             while(!reader.stats().finished) { require(Clock::now()<deadline,"Dropped frame accounting did not finish");std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
             const auto stats=reader.stats();
-            // At 130 ms the queue trims to 30 ms, removing 4800 source frames.
-            require(stats.discarded_bytes==28800 && stats.discarded_frames==4800,"PCM gaps account for removed source frames, not elapsed polling time");
+            constexpr auto removed=(lhdc::pcm_queue_duration_ms+10-lhdc::pcm_recovery_retained_ms)*48;
+            require(stats.discarded_bytes==removed*6 && stats.discarded_frames==removed,"PCM gaps account for removed source frames, not elapsed polling time");
             std::vector<std::uint8_t> block(2880);std::uint64_t discarded=0;
-            require(reader.pop(block,&discarded) && discarded==4800,"Each consumed block carries its corresponding PCM discontinuity");
+            require(reader.pop(block,&discarded) && discarded==removed,"Each consumed block carries its corresponding PCM discontinuity");
         }
         for(const bool overflow:{false,true}) {
             unsigned reads=0,resets=0;

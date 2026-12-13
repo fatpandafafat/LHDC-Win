@@ -395,6 +395,9 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
             catch (const std::exception&) { link_known=false; }
             std::ostringstream snapshot;
             snapshot << "{\"event\":\"direct_audio_progress\",\"kbps\":"<<encoder.bitrate()<<",\"packets\":" << packets << ",\"bytes\":" << bytes << ",\"nonzero_blocks\":" << nonzero_blocks
+                << ",\"stream_us\":" << std::chrono::duration_cast<std::chrono::microseconds>(report_started-stream_started_at).count()
+                << ",\"frames\":" << frames << ",\"out_mtu\":" << media_mtu << ",\"sample_rate\":" << profile.sample_rate
+                << ",\"link_known\":" << (link_known?"true":"false")
                 << ",\"queue_ms\":" << queue_ms << ",\"queue_limit_ms\":"<<pcm_queue_duration_ms<<",\"queue_high_water_bytes\":"<<capture.queue.high_water
                 << ",\"pipeline_latency_ms\":"<<latency_ms
                 << ",\"buffered_bytes\":" << info.BufferedBytes << ",\"produced_bytes\":" << info.ProducedBytes

@@ -50,7 +50,7 @@ void PcmReader::run(std::stop_token stop) {
             const auto read_us=elapsed_us(started);
             const bool changed=chunk.state.Epoch!=initial_.Epoch;
             const bool overrun=!changed && chunk.state.DroppedBytes!=0;
-            const auto kernel_limit=static_cast<std::uint64_t>(initial_.SampleRate)*initial_.BlockAlign*pcm_queue_duration_ms/1000;
+            const auto kernel_limit=static_cast<std::uint64_t>(initial_.SampleRate)*initial_.BlockAlign*pcm_kernel_limit_ms/1000;
             const bool stale=!changed && chunk.bytes.size()+chunk.state.BufferedBytes>kernel_limit;
             if(overrun || stale) reset_();
             std::vector<std::uint8_t> converted;

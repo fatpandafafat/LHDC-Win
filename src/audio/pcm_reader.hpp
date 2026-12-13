@@ -8,7 +8,8 @@
 #include <mutex>
 #include <thread>
 namespace lhdc {
-inline constexpr unsigned pcm_queue_duration_ms=120;
+inline constexpr unsigned pcm_queue_duration_ms=LHDC_USER_QUEUE_MS;
+inline constexpr unsigned pcm_kernel_limit_ms=120;
 inline constexpr unsigned pcm_preroll_ms=20;
 inline constexpr unsigned pcm_recovery_retained_ms=30;
 struct PcmReadStats {
