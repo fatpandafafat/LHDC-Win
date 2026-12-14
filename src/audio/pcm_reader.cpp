@@ -38,6 +38,18 @@ PcmReadStats PcmReader::stats() const {
     if(error_) std::rethrow_exception(error_);
     auto result=stats_;result.queue=queue_.stats();return result;
 }
+std::size_t PcmReader::drain(unsigned retained_ms) {
+    std::lock_guard lock(mutex_);
+    if(error_) std::rethrow_exception(error_);
+    const auto retained=capacity_/frame_bytes_*retained_ms/pcm_queue_duration_ms*frame_bytes_;
+    const auto discarded=queue_.trim(retained);
+    if(discarded) {
+        stats_.drained_bytes+=discarded;
+        stats_.discarded_frames+=discarded/frame_bytes_;
+        ++stats_.drains;
+    }
+    return discarded;
+}
 void PcmReader::run(std::stop_token stop) {
     try {
         AudioTask priority;

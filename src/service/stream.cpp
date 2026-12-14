@@ -366,7 +366,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
     PcmReader reader([&](std::size_t count){return pcm.read(count);},[&]{pcm.reset();},state,profile);
     auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
     auto started=std::chrono::steady_clock::now();
-    std::uint64_t frames=0,packets=0,bytes=0,nonzero_blocks=0;
+    std::uint64_t frames=0,packets=0,bytes=0,nonzero_blocks=0,report_packets=0;
     std::uint64_t discarded_frames=0,encoder_discarded_samples=0;
     std::uint64_t send_stalls=0;
     // The cost of the call-state poll. It runs on the watcher's own thread, so
@@ -592,8 +592,11 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
                 << ",\"max_encode_us\":" << max_encode_us << ",\"max_wait_us\":" << max_wait_us << ",\"max_report_us\":" << max_report_us << ",\"max_profile_us\":" << max_profile_us << ",\"max_state_us\":" << max_state_us << ",\"max_log_us\":" << max_log_us
                 << ",\"window_send_us\":" << window_send_us << ",\"window_pending_age_us\":" << window_pending_age_us
                 << ",\"max_link_query_us\":" << house.max_link_query_us << ",\"max_spatial_us\":" << house.max_spatial_us
-                << ",\"max_settings_us\":" << house.max_settings_us << ",\"hfp_poll_failures\":" << hfp.poll_failures() << "}";
+                << ",\"max_settings_us\":" << house.max_settings_us << ",\"hfp_poll_failures\":" << hfp.poll_failures()
+                << ",\"packets_per_second\":" << (packets-report_packets)*1000000.0/std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::microseconds>(report_started-report).count())
+                << ",\"drains\":" << capture.drains << ",\"drained_pcm_bytes_total\":" << capture.drained_bytes << "}";
             progress.submit(snapshot.str());
+            report_packets=packets;
             window_send_us=0;window_pending_age_us=0;
             max_log_us=std::max(max_log_us,elapsed_us(log_started));
             max_report_us=std::max(max_report_us,elapsed_us(report_started));
@@ -602,6 +605,14 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         const auto feedback=reader.stats();
         const auto queue_ms=1000.0*feedback.queue.queued/byte_rate;
         const auto desired=bitrate_control.observe(clock_ms(),queue_ms,feedback.dropped_bytes(),timing.pending_age_us/1000.0);
+        if(bitrate_control.take_drain()) {
+            // The link is clean but a stall left the queue deep, and real-time
+            // pacing never sends it down. Skip it once to get the headroom back.
+            const auto drained=reader.drain(pcm_recovery_retained_ms);
+            std::osyncstream(std::cout)<<"{\"event\":\"pcm_drained\",\"kbps\":"<<encoder.bitrate()
+                <<",\"queue_ms\":"<<queue_ms<<",\"drained_ms\":"<<1000.0*drained/byte_rate
+                <<",\"retained_ms\":"<<pcm_recovery_retained_ms<<"}"<<std::endl;
+        }
         if(desired!=encoder.bitrate()) {
             const auto previous=encoder.bitrate();
             encoder.set_bitrate(desired);
@@ -609,6 +620,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
             publish_active_format(profile.sample_rate,profile.bits);
             std::osyncstream(std::cout)<<"{\"event\":\"codec_bitrate_changed\",\"previous_kbps\":"<<previous
                 <<",\"kbps\":"<<desired<<",\"adaptive_bitrate\":"<<(adaptive?"true":"false")
+                <<",\"reason\":\""<<BitrateControl::name(bitrate_control.reason())<<"\""
                 <<",\"queue_ms\":"<<queue_ms<<",\"pending_age_us\":"<<timing.pending_age_us<<",\"dropped_bytes_total\":"<<feedback.dropped_bytes()<<",\"restart\":false}"<<std::endl;
         }
     }
@@ -627,6 +639,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         << ",\"max_pending_age_us\":"<<max_pending_age_us
         << ",\"send_stalls\":"<<send_stalls<<",\"max_hfp_check_us\":"<<max_hfp_check_us
         << ",\"silence_suspensions\":"<<suspensions<<",\"peer_suspensions\":"<<peer_suspensions<<",\"refused_resumes\":"<<refused_resumes
+        << ",\"drains\":"<<capture.drains<<",\"drained_pcm_bytes_total\":"<<capture.drained_bytes
         << ",\"pending_signal\":" << finished.pending_signal << ",\"pending_media\":" << finished.pending_media
         << ",\"pending_avrcp\":" << finished.pending_avrcp << "}" << std::endl;
 }
