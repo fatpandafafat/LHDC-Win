@@ -28,6 +28,7 @@ bool adaptive_bitrate_enabled() {
 }
 bool spatial_audio_enabled() { return policy_enabled(L"SpatialAudio",true); }
 bool pause_on_disconnect_enabled() { return policy_enabled(L"PauseOnDisconnect",true); }
+bool suspend_on_silence_enabled() { return policy_enabled(L"SuspendOnSilence",true); }
 void publish_active_bitrate(unsigned kbps) {
     const DWORD value=kbps;
     const auto result=RegSetKeyValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\LHDC-Win",L"ActiveBitrate",REG_DWORD,&value,sizeof(value));
@@ -148,6 +149,7 @@ void inspect_audio_service() {
         << ",\"ceiling_kbps\":"<<ceiling
         << ",\"spatial_audio\":"<<(spatial_audio_enabled()?"true":"false")
         << ",\"pause_on_disconnect\":"<<(pause_on_disconnect_enabled()?"true":"false")
+        << ",\"suspend_on_silence\":"<<(suspend_on_silence_enabled()?"true":"false")
         << "}\n";
 }
 }

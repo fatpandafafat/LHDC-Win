@@ -11,10 +11,16 @@ struct MediaPauseOutcome {
     unsigned playback_status=0;
     std::string application;
     std::string error;
+    // Every session the broker knows, and the ones this request paused.
+    unsigned sessions=0;
+    unsigned paused_sessions=0;
+    std::string paused_applications;
 };
 // Reads the current media session without changing anything.
 MediaPauseOutcome inspect_media_session();
-// Pauses the media session that is playing. Nothing is paused when no session
-// is active or when the session is not playing.
+// Pauses every media session that is playing. The current session the
+// broker names is only the one that last had focus; the stream that lost the
+// headphones can come from any of them. Nothing is paused when no session
+// plays.
 MediaPauseOutcome pause_current_media();
 }

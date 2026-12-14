@@ -210,6 +210,9 @@ static int run(int argc,char** argv) {
                 +",\"playback_status\":"+std::to_string(outcome.playback_status)
                 +",\"was_playing\":"+(outcome.was_playing?"true":"false")
                 +",\"paused\":"+(outcome.paused?"true":"false")
+                +",\"sessions\":"+std::to_string(outcome.sessions)
+                +",\"paused_sessions\":"+std::to_string(outcome.paused_sessions)
+                +",\"paused_applications\":"+lhdc::json_string(outcome.paused_applications)
                 +",\"error\":"+lhdc::json_string(outcome.error)+"}";
             std::cout << line << "\n";
             if(argc==3) write_result(argv[2],line);

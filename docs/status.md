@@ -1,5 +1,14 @@
 # 验证状态
 
+## 0.8.8-r25：自适应码率、多设备连接、断开时暂停（已构建与单测，尚未实机验证）
+
+详见 [r25-adaptive-multipoint-disconnect.md](r25-adaptive-multipoint-disconnect.md)。
+
+- 码率控制：一次事件只降一档，已证明的码率快速一步回升。
+- 静音 3 s 挂起 AVDTP 流、出声即恢复；耳机主动挂起时保持挂起，不抢回。
+- 断开时先暂停所有正在播放的媒体会话，再把端点标为断开。
+- 验证：Release 构建，12 项 CTest 全过（码率测试按新策略重写，信令测试新增挂起与拒绝 Start）。服务改动未在耳机上运行。
+
 ## 0.8.8-r24：媒体线程减负、统计查询不再排在媒体发送后面、MTU 679 来源（已构建、单测并发布，尚未实机验证）
 
 详见 [r24-media-thread-and-mtu.md](r24-media-thread-and-mtu.md)。

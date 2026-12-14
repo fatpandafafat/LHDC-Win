@@ -6,6 +6,8 @@
 #include <thread>
 #include <memory>
 #include <deque>
+#include <mutex>
+#include <condition_variable>
 #include "audio/volume_sync.hpp"
 namespace lhdc {
 void inspect_playback_compatibility(Profile profile);
@@ -27,6 +29,17 @@ public:
     void start(std::uint32_t block_samples);
     void check();
     SendTiming send(std::span<const std::uint8_t> sdu);
+    // Suspends the running stream so the headphones are free to serve another
+    // source; the media channel stays open. Queued packets are sent first.
+    void suspend_media();
+    // Starts a suspended stream again. False when the headphones refused,
+    // for example while they play from another device.
+    bool resume_media();
+    // The stream is suspended, by suspend_media() or by the headphones.
+    bool media_suspended() const { return media_suspended_.load(); }
+    // The headphones suspended the stream themselves, normally because
+    // another device started playing to them. Cleared by a resume.
+    bool peer_suspended() const { return peer_suspended_.load(); }
     SessionCompletion finish();
     const LHDC_INFO& media_info() const { return media_info_; }
     // Live state of the media channel, including the driver's in-flight
@@ -35,6 +48,12 @@ public:
     LHDC_INFO channel_info();
 private:
     void stop_monitor();
+    enum class Request { none,suspend,start };
+    // The monitor owns the signalling reads while the stream runs, so the
+    // stream exchanges that follow Start run on it.
+    bool request(Request request);
+    void serve_request();
+    void drain_media();
     Transport transport_;
     std::unique_ptr<VolumeSync> volume_;
     Signalling protocol_;
@@ -51,5 +70,10 @@ private:
     std::deque<std::uint32_t> pending_sizes_;
     std::uint64_t pending_bytes_=0;
     bool finished_=false;
+    std::mutex request_mutex_;
+    std::condition_variable request_done_;
+    Request request_=Request::none;
+    bool request_result_=false;
+    std::atomic<bool> media_suspended_=false,peer_suspended_=false;
 };
 }

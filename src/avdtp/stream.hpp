@@ -12,6 +12,10 @@ public:
     void media_ready();
     void start();
     void suspend();
+    // The peer suspended the stream. It is open and may be started again.
+    void suspended_by_peer();
+    // A Start that was exchanged outside the stream was accepted.
+    void resumed();
     void close();
     void abort();
     StreamState state() const { return state_; }

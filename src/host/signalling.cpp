@@ -79,6 +79,12 @@ av::Message Signalling::exchange(av::Signal signal,const av::Bytes& payload) {
     }
     throw std::runtime_error("AVDTP transaction timed out");
 }
+bool Signalling::request(av::Signal signal,const av::Bytes& payload) {
+    const auto response=exchange(signal,payload);
+    if (response.type==av::MessageType::accept && !response.payload.empty())
+        throw std::runtime_error("Unexpected AVDTP Accept payload for signal "+std::to_string(unsigned(signal)));
+    return response.type==av::MessageType::accept;
+}
 av::Bytes Signalling::accept(av::Signal signal,const av::Bytes& payload) {
     auto response=exchange(signal,payload);
     if (response.type!=av::MessageType::accept)
@@ -94,7 +100,13 @@ bool Signalling::poll_peer(DWORD timeout_ms) {
     }
     const auto message=receive_message(first);
     if (message.type!=av::MessageType::command) throw std::runtime_error("Unexpected unsolicited AVDTP response");
-    if (respond(message)) throw std::runtime_error("Peer requested stream stop, signal="+std::to_string(unsigned(message.signal)));
+    if (respond(message)) {
+        // A headphone that serves several sources suspends this one when
+        // another starts playing. The stream stays open and can be started
+        // again, so the caller decides what to do with it.
+        if (message.signal==av::Signal::suspend) { peer_suspended_=true; return true; }
+        throw std::runtime_error("Peer requested stream stop, signal="+std::to_string(unsigned(message.signal)));
+    }
     return true;
 }
 }

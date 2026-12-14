@@ -8,6 +8,7 @@
 namespace av=lhdc::avdtp;
 namespace lhdc {
 constexpr DWORD media_send_timeout_ms=500;
+constexpr DWORD monitor_poll_ms=50;
 static void cleanup_error(const char* event,const std::exception& error) {
     std::osyncstream(std::cerr) << "{\"event\":" << json_string(event) << ",\"message\":" << json_string(error.what()) << "}" << std::endl;
 }
@@ -76,6 +77,7 @@ void MediaSession::poll_idle() {
     // The service thread owns reads until Start; the streaming monitor takes
     // over afterwards. No background reader may race a configuration exchange.
     protocol_.poll_peer(5);
+    if (protocol_.take_peer_suspend()) throw std::runtime_error("Peer requested stream stop, signal=9");
 }
 void MediaSession::close_prepared() {
     stream_->close();protocol_.set_configuration({});
@@ -93,14 +95,72 @@ void MediaSession::start(std::uint32_t block_samples) {
     monitor_=std::thread([&] {
         try {
             while (!stop_.load()) {
-                try { protocol_.poll_peer(); }
+                serve_request();
+                // Short reads keep a suspend or resume request waiting for at
+                // most one of them. A read that times out costs no radio time.
+                try { protocol_.poll_peer(monitor_poll_ms); }
                 catch (const WindowsError& error) {
                     if (stop_.load() && error.code==ERROR_OPERATION_ABORTED) break;
                     throw;
                 }
+                if (protocol_.take_peer_suspend()) {
+                    stream_->suspended_by_peer();
+                    peer_suspended_.store(true);
+                    media_suspended_.store(true);
+                    std::osyncstream(std::cout)<<"{\"event\":\"media_suspended\",\"reason\":\"peer\"}"<<std::endl;
+                }
             }
         } catch (...) { monitor_error_=std::current_exception(); signal_failed_.store(true); }
+        request_done_.notify_all();
     });
+}
+void MediaSession::serve_request() {
+    Request pending;
+    { std::lock_guard lock(request_mutex_); pending=request_; }
+    if (pending==Request::none) return;
+    bool result=true;
+    if (pending==Request::suspend) {
+        if (stream_->state()==av::StreamState::streaming) stream_->suspend();
+        media_suspended_.store(true);
+    } else if (stream_->state()==av::StreamState::opened) {
+        result=protocol_.request(av::Signal::start,{static_cast<std::uint8_t>(remote_seid_<<2)});
+        if (result) {
+            stream_->resumed();
+            media_suspended_.store(false);
+            peer_suspended_.store(false);
+        }
+    }
+    { std::lock_guard lock(request_mutex_); request_=Request::none; request_result_=result; }
+    request_done_.notify_all();
+}
+bool MediaSession::request(Request request) {
+    if (!monitor_.joinable()) throw std::logic_error("Stream requests require a started stream");
+    std::unique_lock lock(request_mutex_);
+    request_=request;
+    // The monitor answers within one read; a failed exchange ends the
+    // monitor, and check() reports that failure.
+    while (request_!=Request::none && !signal_failed_.load())
+        request_done_.wait_for(lock,std::chrono::milliseconds(50));
+    const bool result=request_==Request::none && request_result_;
+    request_=Request::none;
+    lock.unlock();
+    check();
+    return result;
+}
+void MediaSession::drain_media() {
+    while (!pending_media_.empty()) {
+        pending_media_.front()->wait(media_send_timeout_ms);
+        pending_media_.pop_front();
+        pending_bytes_-=pending_sizes_.front();
+        pending_sizes_.pop_front();
+    }
+}
+void MediaSession::suspend_media() {
+    drain_media();
+    request(Request::suspend);
+}
+bool MediaSession::resume_media() {
+    return request(Request::start);
 }
 void MediaSession::check() {
     if (volume_) volume_->check();
@@ -155,19 +215,15 @@ void MediaSession::stop_monitor() {
     monitor_.join();
 }
 SessionCompletion MediaSession::finish() {
-    while (!pending_media_.empty()) {
-        pending_media_.front()->wait(media_send_timeout_ms);
-        pending_media_.pop_front();
-        pending_bytes_-=pending_sizes_.front();
-        pending_sizes_.pop_front();
-    }
+    drain_media();
     volume_.reset();
     stop_monitor();
     if (monitor_error_) std::rethrow_exception(monitor_error_);
     const auto stats=transport_.info(LHDC_CHANNEL_MEDIA);
     if (stats.PendingRequests || stats.CompletedBytes-media_info_.CompletedBytes!=sent_bytes_ || stats.SubmittedBytes-media_info_.SubmittedBytes!=sent_bytes_)
         throw std::runtime_error("Media completion totals differ from submitted SDUs");
-    stream_->suspend(); stream_->close(); protocol_.set_configuration({});
+    if (stream_->state()==av::StreamState::streaming) stream_->suspend();
+    stream_->close(); protocol_.set_configuration({});
     transport_.close(LHDC_CHANNEL_MEDIA); transport_.close();
     const auto final_media=transport_.info(LHDC_CHANNEL_MEDIA),final_signal=transport_.info();
     const auto final_avrcp=transport_.info(LHDC_CHANNEL_AVRCP);

@@ -98,10 +98,21 @@ int main() {
             Link link;auto protocol=link.protocol();
             protocol.set_configuration(av::local_capabilities({48000,24,500}));
             link.incoming={av::command(3,signal,av::Bytes{4})};
-            rejects([&]{protocol.poll_peer(5);},"Peer stop must terminate the prepared session after acknowledgement");
+            if(signal==av::Signal::suspend) {
+                require(protocol.poll_peer(5) && protocol.take_peer_suspend(),"A peer Suspend is reported, not treated as a lost stream");
+                require(!protocol.take_peer_suspend(),"A peer Suspend is reported once");
+            } else rejects([&]{protocol.poll_peer(5);},"Peer stop must terminate the prepared session after acknowledgement");
             auto reply=av::command(3,signal);reply[0]|=2;
             require(link.outgoing==std::vector<av::Bytes>{reply},"Peer stop must be acknowledged");
             require(protocol.peer_released()==(signal!=av::Signal::suspend),"Only Close and Abort release the peer configuration");
+        }
+        {
+            // A headphone that plays from another source may refuse Start.
+            Link link;auto protocol=link.protocol();
+            link.incoming={av::unhex("03070431")};
+            require(!protocol.request(av::Signal::start,av::Bytes{4}),"A refused Start is reported, not thrown");
+            link.incoming={av::unhex("1207")};
+            require(protocol.request(av::Signal::start,av::Bytes{4}),"An accepted Start is reported");
         }
         {
             Link link;auto protocol=link.protocol();

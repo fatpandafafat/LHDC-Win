@@ -35,6 +35,13 @@ void Stream::suspend() {
     if (state_!=StreamState::streaming) throw std::logic_error("Suspend requires a streaming endpoint");
     empty_accept(Signal::suspend); state_=StreamState::opened;
 }
+void Stream::suspended_by_peer() {
+    if (state_==StreamState::streaming) state_=StreamState::opened;
+}
+void Stream::resumed() {
+    if (state_!=StreamState::opened || !media_ready_) throw std::logic_error("Resume requires a suspended open stream");
+    state_=StreamState::streaming;
+}
 void Stream::close() {
     if (state_!=StreamState::opened) throw std::logic_error("Close requires an opened, suspended endpoint");
     empty_accept(Signal::close); state_=StreamState::idle; media_ready_=false; readback_=ConfigurationReadback::unverified;

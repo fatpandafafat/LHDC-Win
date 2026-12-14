@@ -25,6 +25,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <future>
+#include <memory>
 #include <stop_token>
 #include <shlobj.h>
 #include <userenv.h>
@@ -256,17 +258,26 @@ private:
     Snapshot latest_;
     std::jthread worker_;
 };
-// A stream that the link dropped leaves the media playing on another device.
-// The pause runs on its own thread so the service keeps watching the link.
+// A stream that the link dropped leaves the media playing. Once the endpoint
+// is marked disconnected Windows moves that media to the next output, the
+// speakers, so the pause has to land first. The caller waits for it, but not
+// for longer than a pause normally takes: a hung user session must not keep
+// the endpoint connected.
 void pause_media_on_disconnect() {
     if(!pause_on_disconnect_enabled()) return;
-    std::thread([]{
-        if(!run_as_user(L"pause-media")) {
-            std::osyncstream(std::cerr)<<"{\"event\":\"media_pause_on_disconnect\",\"paused\":false,\"error\":\"The user session could not be reached\"}"<<std::endl;
-        }
-    }).detach();
+    const auto started=std::chrono::steady_clock::now();
+    auto task=std::make_shared<std::packaged_task<bool()>>([]{ return run_as_user(L"pause-media"); });
+    auto result=task->get_future();
+    std::thread([task]{ (*task)(); }).detach();
+    if(result.wait_for(std::chrono::seconds(3))!=std::future_status::ready) {
+        std::osyncstream(std::cerr)<<"{\"event\":\"media_pause_on_disconnect\",\"paused\":false,\"error\":\"The pause did not finish within 3 s\"}"<<std::endl;
+        return;
+    }
+    const bool reached=result.get();
+    std::osyncstream(reached?std::cout:std::cerr)<<"{\"event\":\"media_pause_on_disconnect\",\"user_session_reached\":"<<(reached?"true":"false")
+        <<",\"elapsed_ms\":"<<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count()<<"}"<<std::endl;
 }
-void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) {
+void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,bool& played) {
     AudioTask priority; Pacer pacer;
     auto quality=profile;
     const auto revision=capability_revision();
@@ -383,6 +394,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
     publish_active_bitrate(encoder.bitrate());
     publish_active_ceiling(profile.kbps);
     publish_active_format(profile.sample_rate,profile.bits);
+    played=true;
     std::osyncstream(std::cout) << "{\"event\":\"direct_audio_started\",\"source\":\"WaveRT\",\"sample_rate\":" << profile.sample_rate << ",\"bits\":" << profile.bits << ",\"kbps\":" << encoder.bitrate()
         << ",\"ceiling_kbps\":"<<profile.kbps<<",\"adaptive_bitrate\":"<<(adaptive?"true":"false")
         << ",\"preroll_ms\":"<<pcm_preroll_ms
@@ -393,6 +405,21 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
     // Session maxima hide when a stall happened; these reset every report so
     // a recovery can be matched to the second it occurred in.
     std::int64_t window_send_us=0,window_pending_age_us=0;
+    // A stream that carries only digital silence still takes the radio, and a
+    // headphone connected to a phone as well then plays the phone with gaps.
+    // Silence suspends the stream and the first audible block starts it again;
+    // Start takes about 60 ms. When the headphones suspend the stream
+    // themselves, another device took them over: the stream stays suspended
+    // until this computer was quiet for a moment and plays again, instead of
+    // taking them back while the other device plays.
+    constexpr auto silence_suspend=std::chrono::milliseconds(3000);
+    constexpr auto peer_quiet=std::chrono::milliseconds(1500);
+    constexpr auto refused_retry=std::chrono::milliseconds(2000);
+    const bool suspend_on_silence=suspend_on_silence_enabled();
+    auto last_audible=std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point suspended_at{},peer_since{},next_resume{};
+    std::uint64_t suspended_samples=0,suspensions=0,peer_suspensions=0,refused_resumes=0;
+    bool peer_hold=false,peer_quiet_seen=false;
     while (!stopped(stop)) {
         if(std::chrono::steady_clock::now()>=next_hfp_check) {
             // The watcher polls the call state on its own thread, so reading it
@@ -427,7 +454,55 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
             std::osyncstream(std::cout)<<"{\"event\":\"media_timeline_resync\",\"skipped_samples\":"<<skipped
                 <<",\"encoder_discarded_samples\":"<<buffered<<"}"<<std::endl;
         }
-        if (std::any_of(block.begin(),block.end(),[](auto value){return value!=0;})) ++nonzero_blocks;
+        const auto block_at=std::chrono::steady_clock::now();
+        const bool audible=std::any_of(block.begin(),block.end(),[](auto value){return value!=0;});
+        if (audible) { ++nonzero_blocks; }
+        if (session.media_suspended()) {
+            suspended_samples+=encoder.block_samples();
+            if (session.peer_suspended() && !peer_hold) {
+                peer_hold=true; peer_quiet_seen=false; peer_since=block_at; suspended_at=block_at;
+                ++peer_suspensions;
+                publish_active_bitrate(0);
+            }
+            if (peer_hold && !audible && block_at-std::max(last_audible,peer_since)>=peer_quiet) peer_quiet_seen=true;
+            if (audible) last_audible=block_at;
+            if (!audible || (peer_hold && !peer_quiet_seen) || block_at<next_resume) continue;
+            const auto resuming=std::chrono::steady_clock::now();
+            if (!session.resume_media()) {
+                ++refused_resumes;
+                next_resume=std::chrono::steady_clock::now()+refused_retry;
+                std::osyncstream(std::cout)<<"{\"event\":\"media_resume_refused\",\"peer_hold\":"<<(peer_hold?"true":"false")<<"}"<<std::endl;
+                continue;
+            }
+            // This block is encoded; the samples before it were skipped. RTP
+            // time continues across them, and the encoder drops the silence
+            // it buffered before the suspend.
+            suspended_samples-=encoder.block_samples();
+            const auto buffered=encoder.buffered_samples();
+            packetizer.skip_samples(suspended_samples+buffered);
+            encoding_profile.kbps=encoder.bitrate();
+            encoder=Encoder(encoding_profile,payload_mtu);
+            std::osyncstream(std::cout)<<"{\"event\":\"media_resumed\",\"reason\":"<<(peer_hold?"\"audio_after_peer_suspend\"":"\"audio\"")
+                <<",\"suspended_ms\":"<<std::chrono::duration_cast<std::chrono::milliseconds>(resuming-suspended_at).count()
+                <<",\"start_ms\":"<<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-resuming).count()
+                <<",\"skipped_samples\":"<<suspended_samples+buffered<<",\"kbps\":"<<encoder.bitrate()<<"}"<<std::endl;
+            suspended_samples=0; peer_hold=false; peer_quiet_seen=false;
+            started=pace_origin();
+            publish_active_bitrate(encoder.bitrate());
+            publish_active_ceiling(profile.kbps);
+            publish_active_format(profile.sample_rate,profile.bits);
+        } else if (audible) {
+            last_audible=block_at;
+        } else if (suspend_on_silence && block_at-last_audible>=silence_suspend) {
+            session.suspend_media();
+            ++suspensions;
+            suspended_at=block_at;
+            suspended_samples=encoder.block_samples();
+            publish_active_bitrate(0);
+            std::osyncstream(std::cout)<<"{\"event\":\"media_suspended\",\"reason\":\"silence\",\"silent_ms\":"
+                <<std::chrono::duration_cast<std::chrono::milliseconds>(block_at-last_audible).count()<<"}"<<std::endl;
+            continue;
+        }
         const auto encode_started=std::chrono::steady_clock::now();
         const auto packet=encoder.encode(block);
         max_encode_us=std::max(max_encode_us,elapsed_us(encode_started));
@@ -551,6 +626,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp) 
         << ",\"max_send_us\":"<<max_send_us<<",\"max_submit_us\":"<<max_submit_us<<",\"max_io_wait_us\":"<<max_io_wait_us<<",\"max_completion_us\":"<<max_completion_us
         << ",\"max_pending_age_us\":"<<max_pending_age_us
         << ",\"send_stalls\":"<<send_stalls<<",\"max_hfp_check_us\":"<<max_hfp_check_us
+        << ",\"silence_suspensions\":"<<suspensions<<",\"peer_suspensions\":"<<peer_suspensions<<",\"refused_resumes\":"<<refused_resumes
         << ",\"pending_signal\":" << finished.pending_signal << ",\"pending_media\":" << finished.pending_media
         << ",\"pending_avrcp\":" << finished.pending_avrcp << "}" << std::endl;
 }
@@ -559,10 +635,14 @@ void serve_audio(HANDLE stop,unsigned duration_seconds) {
     ComApartment apartment(COINIT_MULTITHREADED);
     std::unique_ptr<HfpWatcher> hfp;
     bool was_hfp=false;
-    // A stream that was running when the link dropped leaves the media
-    // playing on another device.
-    bool interrupted=false;
-    bool streaming=false;
+    // A link that drops while a stream plays, or within a few seconds after a
+    // stream ended, leaves the media playing. The stream may end on its own
+    // first: the headphones vanish, the render stream stops, and only then
+    // does the Bluetooth stack report the device as gone. So every stream
+    // that played arms the pause for a short window, and the pause fires when
+    // the link is reported down inside it.
+    constexpr auto pause_window=std::chrono::seconds(10);
+    std::optional<std::chrono::steady_clock::time_point> pause_armed_until;
     auto next_spatial_policy=std::chrono::steady_clock::now();
     publish_active_bitrate(0);
     const auto started=std::chrono::steady_clock::now();
@@ -577,19 +657,22 @@ void serve_audio(HANDLE stop,unsigned duration_seconds) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     });
+    // Pauses the media when the armed window sees the link go down. Runs
+    // before the endpoint is marked disconnected.
+    auto pause_if_lost=[&](bool connected) {
+        if (!pause_armed_until) return;
+        if (connected && std::chrono::steady_clock::now()<*pause_armed_until) return;
+        const bool lost=!connected;
+        pause_armed_until.reset();
+        if (lost) pause_media_on_disconnect();
+    };
     while (!stopped(stop)) {
         bool retry=true;
+        bool played=false;
         try {
             const auto profile=service_profile();
             const bool connected=bluetooth_connected(target_device().address);
-            // The flag stays set while the bluetooth stack still reports the
-            // device as connected. A transport failure reaches this loop
-            // before the connection state is updated, and clearing the flag
-            // on that first report would swallow the pause.
-            if (!connected && interrupted) {
-                interrupted=false;
-                pause_media_on_disconnect();
-            }
+            pause_if_lost(connected);
             if (std::chrono::steady_clock::now()>=next_spatial_policy) {
                 next_spatial_policy=std::chrono::steady_clock::now()+std::chrono::seconds(2);
                 apply_spatial_policy();
@@ -614,29 +697,36 @@ void serve_audio(HANDLE stop,unsigned duration_seconds) {
                 const auto path=find_direct_pcm();
                 if (path) {
                     DirectPcm pcm(*path);
-                    streaming=true;
-                    transfer(pcm,stop,profile,*hfp);
-                    streaming=false;
+                    transfer(pcm,stop,profile,*hfp,played);
                     retry=false;
-                    // The link is healthy again, so a later drop is a new event
-                    // and must not pause the media a second time.
-                    interrupted=false;
+                    if (played) pause_armed_until=std::chrono::steady_clock::now()+pause_window;
                 }
             } else {
                 hfp.reset();
                 was_hfp=false;
             }
         } catch (const std::exception& error) {
-            // Only a stream that was running when the failure happened counts
-            // as a lost link. A failure while the service waits for the
-            // headphones leaves the media alone.
-            if(streaming) interrupted=true;
+            // Only a stream that played counts as a lost link. A failure while
+            // the service waits for the headphones leaves the media alone.
+            if (played) pause_armed_until=std::chrono::steady_clock::now()+pause_window;
             hfp.reset();
             was_hfp=false;
             std::cerr << "{\"event\":\"service_audio_error\",\"message\":" << json_string(error.what()) << "}" << std::endl;
         }
         publish_active_bitrate(0);
-        if (retry && WaitForSingleObject(stop,1000)==WAIT_OBJECT_0) break;
+        if (!retry) continue;
+        // While the pause is armed, watch the link closely: the pause has to
+        // reach the player before the endpoint is marked disconnected and
+        // Windows moves the media to the speakers.
+        bool stopping=false;
+        for (int slice=0;slice<10;++slice) {
+            if (WaitForSingleObject(stop,100)==WAIT_OBJECT_0) { stopping=true; break; }
+            if (!pause_armed_until) continue;
+            try {
+                if (!bluetooth_connected(target_device().address)) break;
+            } catch (const std::exception&) { break; }
+        }
+        if (stopping) break;
     }
     publish_active_bitrate(0);
 }

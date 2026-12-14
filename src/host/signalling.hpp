@@ -12,7 +12,12 @@ public:
     avdtp::Bytes accept(avdtp::Signal signal,const avdtp::Bytes& payload={});
     void set_configuration(avdtp::Bytes selected) { selected_=std::move(selected); }
     void set_profile(Profile profile) { profile_=profile; }
+    // Sends a command the peer may refuse. True when it was accepted.
+    bool request(avdtp::Signal signal,const avdtp::Bytes& payload);
+    // Answers one peer command. A peer Suspend is accepted and reported
+    // through take_peer_suspend(); Close and Abort end the stream.
     bool poll_peer(DWORD timeout_ms=10000);
+    bool take_peer_suspend() { const auto value=peer_suspended_; peer_suspended_=false; return value; }
     bool peer_released() const { return peer_released_; }
 private:
     avdtp::Message receive_message(const avdtp::Bytes& first);
@@ -25,5 +30,6 @@ private:
     avdtp::Bytes selected_;
     std::uint8_t label_=0;
     bool peer_released_=false;
+    bool peer_suspended_=false;
 };
 }

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <iostream>
 #include <syncstream>
@@ -61,25 +62,47 @@ MediaPauseOutcome pause_current_media() {
     MediaPauseOutcome outcome;
     Apartment apartment;
     if(!apartment.initialized()) { outcome.error="COM initialization failed"; return outcome; }
-    const auto view=read_session();
-    outcome.session_found=static_cast<bool>(view.session);
-    outcome.application=view.application;
-    outcome.playback_status=view.status;
-    if(!view.session) {
-        outcome.error=view.error.empty()?"No media session is active":view.error;
-    } else if(view.status!=static_cast<unsigned>(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)) {
-        outcome.error="The media session is not playing";
-    } else {
-        outcome.was_playing=true;
+    const auto playing=static_cast<unsigned>(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+    std::string failures;
+    // A player that just lost its output device can report a changing state
+    // for a moment, so a pass that finds nothing playing is repeated once.
+    for(int pass=0;pass<2 && !outcome.was_playing;++pass) {
+        if(pass) Sleep(250);
         try {
-            outcome.paused=view.session.TryPauseAsync().get();
-            if(!outcome.paused) outcome.error="The media session refused the pause";
+            auto manager=GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+            if(const auto current=manager.GetCurrentSession()) {
+                outcome.application=winrt::to_string(current.SourceAppUserModelId());
+                outcome.playback_status=static_cast<unsigned>(current.GetPlaybackInfo().PlaybackStatus());
+            }
+            const auto sessions=manager.GetSessions();
+            outcome.sessions=sessions.Size();
+            outcome.session_found=outcome.sessions!=0;
+            for(const auto& session:sessions) {
+                const auto application=winrt::to_string(session.SourceAppUserModelId());
+                try {
+                    if(static_cast<unsigned>(session.GetPlaybackInfo().PlaybackStatus())!=playing) continue;
+                    outcome.was_playing=true;
+                    if(session.TryPauseAsync().get()) {
+                        ++outcome.paused_sessions;
+                        if(!outcome.paused_applications.empty()) outcome.paused_applications+=",";
+                        outcome.paused_applications+=application;
+                    } else failures+=std::string(failures.empty()?"":"; ")+application+" refused the pause";
+                } catch(const winrt::hresult_error& error) {
+                    failures+=std::string(failures.empty()?"":"; ")+application+": WinRT error "+std::to_string(static_cast<unsigned long>(error.code()));
+                }
+            }
         } catch(const winrt::hresult_error& error) {
             outcome.error="WinRT error "+std::to_string(static_cast<unsigned long>(error.code()))+": "+winrt::to_string(error.message());
+            return outcome;
         } catch(const std::exception& error) {
             outcome.error=error.what();
+            return outcome;
         }
     }
+    outcome.paused=outcome.paused_sessions!=0;
+    if(!outcome.session_found) outcome.error="No media session is active";
+    else if(!outcome.was_playing) outcome.error="No media session is playing";
+    else if(!failures.empty()) outcome.error=failures;
     // The caller reports the outcome, so the result can also be written to a
     // file for a request that runs in another process.
     return outcome;
