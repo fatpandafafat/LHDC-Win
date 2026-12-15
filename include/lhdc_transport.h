@@ -6,12 +6,8 @@
 #define LHDC_MAX_SDU 4096u
 /* Bound outstanding Bluetooth transfers independently of the PCM queue.
    The service keeps at least this many packets in flight and grows the window
-   until the outstanding media covers LHDC_MEDIA_SEND_DEPTH_MS of audio at the
-   negotiated bitrate. A 1000 kbps LHDC stream submits about 190 packets per
-   second, so four packets only cover 21 ms there; a slow Bluetooth completion
-   outruns that depth, the media thread stalls, and the dropped PCM surfaces
-   as audible stutter. Measuring the depth in time keeps a low bitrate at its
-   previous shallow window while a high bitrate gains the room it needs. */
+   until the packets cover LHDC_MEDIA_SEND_DEPTH_MS of audio, measured
+   in PCM sample frames even when the bitrate changes mid-stream. */
 #define LHDC_MEDIA_SEND_WINDOW 4u
 #define LHDC_MEDIA_SEND_DEPTH_MS 96u
 #define LHDC_MEDIA_SEND_WINDOW_MAX 32u

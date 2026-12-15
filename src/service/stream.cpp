@@ -487,6 +487,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
                 <<",\"start_ms\":"<<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-resuming).count()
                 <<",\"skipped_samples\":"<<suspended_samples+buffered<<",\"kbps\":"<<encoder.bitrate()<<"}"<<std::endl;
             suspended_samples=0; peer_hold=false; peer_quiet_seen=false;
+            bitrate_control.reset_observations(clock_ms(),reader.stats().dropped_bytes());
             started=pace_origin();
             publish_active_bitrate(encoder.bitrate());
             publish_active_ceiling(profile.kbps);
@@ -512,7 +513,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         pacer.wait_until(started+std::chrono::nanoseconds(frames*encoder.block_samples()*1000000000ull/profile.sample_rate));
         max_wait_us=std::max(max_wait_us,elapsed_us(wait_started));
         const auto send_started=std::chrono::steady_clock::now();
-        const auto timing=session.send(sdu);
+        const auto timing=session.send(sdu,packet.frames*encoder.block_samples());
         const auto send_us=elapsed_us(send_started);
         max_send_us=std::max(max_send_us,send_us);
         max_submit_us=std::max(max_submit_us,timing.submit_us);
@@ -549,7 +550,9 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
                 const auto selected=follow_pcm(requested,state.SampleRate,state.Bits,state.FloatingPoint!=0);
                 if (!session.supports_bitrate(selected)) break;
                 adaptive=requested_adaptive;
-                bitrate_control=BitrateControl(selected,adaptive,clock_ms(),payload_mtu);
+                const auto changed_at=clock_ms();
+                bitrate_control=BitrateControl(selected,adaptive,changed_at,payload_mtu);
+                bitrate_control.reset_observations(changed_at,reader.stats().dropped_bytes());
                 profile=selected; quality=requested;
                 publish_active_ceiling(profile.kbps);
                 std::osyncstream(std::cout)<<"{\"event\":\"codec_bitrate_settings\",\"ceiling_kbps\":"<<profile.kbps
@@ -594,7 +597,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
                 << ",\"max_link_query_us\":" << house.max_link_query_us << ",\"max_spatial_us\":" << house.max_spatial_us
                 << ",\"max_settings_us\":" << house.max_settings_us << ",\"hfp_poll_failures\":" << hfp.poll_failures()
                 << ",\"packets_per_second\":" << (packets-report_packets)*1000000.0/std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::microseconds>(report_started-report).count())
-                << ",\"drains\":" << capture.drains << ",\"drained_pcm_bytes_total\":" << capture.drained_bytes << "}";
+                << "}";
             progress.submit(snapshot.str());
             report_packets=packets;
             window_send_us=0;window_pending_age_us=0;
@@ -605,14 +608,6 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         const auto feedback=reader.stats();
         const auto queue_ms=1000.0*feedback.queue.queued/byte_rate;
         const auto desired=bitrate_control.observe(clock_ms(),queue_ms,feedback.dropped_bytes(),timing.pending_age_us/1000.0);
-        if(bitrate_control.take_drain()) {
-            // The link is clean but a stall left the queue deep, and real-time
-            // pacing never sends it down. Skip it once to get the headroom back.
-            const auto drained=reader.drain(pcm_recovery_retained_ms);
-            std::osyncstream(std::cout)<<"{\"event\":\"pcm_drained\",\"kbps\":"<<encoder.bitrate()
-                <<",\"queue_ms\":"<<queue_ms<<",\"drained_ms\":"<<1000.0*drained/byte_rate
-                <<",\"retained_ms\":"<<pcm_recovery_retained_ms<<"}"<<std::endl;
-        }
         if(desired!=encoder.bitrate()) {
             const auto previous=encoder.bitrate();
             encoder.set_bitrate(desired);
@@ -639,7 +634,6 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         << ",\"max_pending_age_us\":"<<max_pending_age_us
         << ",\"send_stalls\":"<<send_stalls<<",\"max_hfp_check_us\":"<<max_hfp_check_us
         << ",\"silence_suspensions\":"<<suspensions<<",\"peer_suspensions\":"<<peer_suspensions<<",\"refused_resumes\":"<<refused_resumes
-        << ",\"drains\":"<<capture.drains<<",\"drained_pcm_bytes_total\":"<<capture.drained_bytes
         << ",\"pending_signal\":" << finished.pending_signal << ",\"pending_media\":" << finished.pending_media
         << ",\"pending_avrcp\":" << finished.pending_avrcp << "}" << std::endl;
 }

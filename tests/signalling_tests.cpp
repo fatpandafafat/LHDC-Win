@@ -1,4 +1,5 @@
 #include "host/signalling.hpp"
+#include "host/media_session.hpp"
 #include <deque>
 #include <iostream>
 #include <stdexcept>
@@ -10,6 +11,15 @@ template<class F> static void rejects(F action,const char* message) {
     try { action(); } catch(const std::exception&) { return; }
     throw std::runtime_error(message);
 }
+// 48 kHz, 5 ms per frame. The same 96 ms budget applies before,
+// during and after a transition between one and two frames per packet.
+static_assert(!lhdc::media_window_full(19,19*240,48000));
+static_assert(lhdc::media_window_full(20,20*240,48000));
+static_assert(!lhdc::media_window_full(9,9*480,48000));
+static_assert(lhdc::media_window_full(10,10*480,48000));
+static_assert(lhdc::media_window_full(15,10*240+5*480,48000));
+static_assert(!lhdc::media_window_full(3,5000,48000));
+static_assert(lhdc::media_window_full(32,3200,48000));
 struct Link {
     std::deque<av::Bytes> incoming;
     std::vector<av::Bytes> outgoing;

@@ -22,8 +22,6 @@ namespace lhdc {
 // - Raises go one step at a time after a short clean run, and every raise is on
 //   probation: the first backlog sends it back and doubles the wait before that
 //   level is tried again.
-// - A deep, steady queue on a clean link is drained once, so the stream gets
-//   its headroom and latency back.
 class BitrateControl {
 public:
     enum class Reason { none,backlog,queue_growth,overflow,loss,probe_failed,raise };
@@ -35,9 +33,8 @@ public:
     std::uint32_t observe(std::uint64_t now_ms,double queue_ms,std::uint64_t dropped_bytes,double pending_ms);
     // Why the last change of bitrate() happened.
     Reason reason() const { return reason_; }
-    // True once after a sample that found a deep, steady PCM queue on a clean
-    // link. The caller trims the queue; the trim is not lost PCM to observe().
-    bool take_drain() { const auto result=drain_; drain_=false; return result; }
+    // Snapshot cumulative loss when resuming or changing settings.
+    void reset_observations(std::uint64_t now_ms,std::uint64_t dropped_bytes);
     static const char* name(Reason reason);
 private:
     // True when moving from level-1 up to level packs fewer frames per packet,
@@ -46,7 +43,7 @@ private:
     // The highest level below index that sends fewer packets per second, or
     // index itself when there is none.
     std::size_t cheaper_level(std::size_t index) const;
-    void leave(std::uint64_t now_ms);
+    void leave(std::uint64_t now_ms,std::size_t target);
     void moved(std::uint64_t now_ms,Reason reason);
     std::vector<std::uint32_t> levels_;
     std::vector<unsigned> frames_per_packet_;
@@ -67,7 +64,6 @@ private:
     // After a step down, evidence of the same event is not counted again
     // before this time.
     std::uint64_t settle_until_=0;
-    std::uint64_t next_drain_=0;
     unsigned pressure_samples_=0;
     double max_pending_ms_=0;
     // The PCM queue depth of the last few samples, to tell a growing queue
@@ -75,7 +71,6 @@ private:
     std::array<double,3> recent_queue_{};
     std::size_t recent_count_=0,recent_next_=0;
     Reason reason_=Reason::none;
-    bool drain_=false;
     bool adaptive_;
 };
 }

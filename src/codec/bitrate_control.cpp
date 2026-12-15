@@ -10,7 +10,7 @@ constexpr std::uint64_t sample_interval_ms=100;
 // faster rate that are already queued keep the backlog up for a while, and
 // counting that backlog again walked one stall down three or four steps in
 // as many tenths of a second. Within this window the same event is not
-// counted again; only a PCM queue about to overflow steps down at once.
+// counted again unless PCM was lost or the queue is about to overflow.
 constexpr std::uint64_t settle_ms=800;
 // Congestion this soon after a step down is the same event going on: the step
 // did not relieve the link.
@@ -18,21 +18,18 @@ constexpr std::uint64_t chain_ms=2000;
 // A raise waits for this long a clean run. A raise that doubles the packet
 // rate on the air waits longer. A raised level is on probation for
 // probation_ms.
-constexpr std::uint64_t raise_stable_ms=2000,costly_raise_stable_ms=5000,probation_ms=2000;
+constexpr std::uint64_t raise_stable_ms=3000,costly_raise_stable_ms=15000,probation_ms=3000;
 // A level that is left is not tried again before its delay. The delay doubles
 // with every departure, so a level the link cannot carry is left alone, and it
 // starts over once the level held for hold_ms.
-constexpr std::uint64_t base_retry_ms=2000,max_retry_ms=60000,hold_ms=30000;
+constexpr std::uint64_t base_retry_ms=6000,max_retry_ms=60000,hold_ms=60000;
+// As in r23, probing a step that doubles the packet rate needs longer backoff.
+constexpr std::uint64_t costly_retry_ms=30000,costly_max_retry_ms=600000;
 // Congestion signals, sampled every 100 ms.
 constexpr double pressure_pending_ms=40,urgent_pending_ms=100;
 constexpr double growth_ms=30,urgent_growth_ms=10;
-// The PCM queue holds 200 ms; the reader trims it at the limit.
-constexpr double overflow_queue_ms=170;
+constexpr double overflow_queue_ms=LHDC_USER_QUEUE_MS-30;
 constexpr unsigned pressure_sample_count=3;
-// A deep queue on a clean link is drained to the depth recovery retains. Each
-// drain skips audio once, so drains are kept apart.
-constexpr double drain_queue_ms=60;
-constexpr std::uint64_t drain_stable_ms=2000,drain_interval_ms=15000;
 // Failures at a level that has no cheaper level below it that are further
 // apart than this are unrelated.
 constexpr std::uint64_t floor_window_ms=10000;
@@ -66,7 +63,8 @@ BitrateControl::BitrateControl(Profile ceiling,bool adaptive,std::uint64_t now_m
         frames_per_packet_.push_back(payload_mtu>=frame?payload_mtu/frame:1u);
     }
     retry_after_.resize(levels_.size());
-    retry_delay_.assign(levels_.size(),base_retry_ms);
+    for (std::size_t i=0;i<levels_.size();++i)
+        retry_delay_.push_back(costlier(i)?costly_retry_ms:base_retry_ms);
     index_=levels_.size()-1;
 }
 std::size_t BitrateControl::cheaper_level(std::size_t index) const {
@@ -74,13 +72,32 @@ std::size_t BitrateControl::cheaper_level(std::size_t index) const {
         if (frames_per_packet_[i]>frames_per_packet_[index]) return i;
     return index;
 }
-void BitrateControl::leave(std::uint64_t now_ms) {
-    // Only the level the ladder leaves is backed off, once per departure.
-    retry_after_[index_]=now_ms+retry_delay_[index_];
-    retry_delay_[index_]=std::min(max_retry_ms,retry_delay_[index_]*2);
+void BitrateControl::leave(std::uint64_t now_ms,std::size_t target) {
+    // A jump from 900 to 500 also crosses 600. Give that packet-rate
+    // boundary its full cooldown even if we never encoded at 600.
+    for (auto i=index_;i>target;--i) {
+        retry_after_[i]=std::max(retry_after_[i],now_ms+retry_delay_[i]);
+        if (i==index_ || costlier(i)) {
+            const auto cap=costlier(i)?costly_max_retry_ms:max_retry_ms;
+            retry_delay_[i]=std::min(cap,retry_delay_[i]*2);
+        }
+    }
+}
+void BitrateControl::reset_observations(std::uint64_t now_ms,std::uint64_t dropped_bytes) {
+    last_sample_=stable_since_=entered_at_=now_ms;
+    last_dropped_=dropped_bytes;
+    recent_count_=recent_next_=0;
+    max_pending_ms_=0;
+    pressure_samples_=floor_hits_=0;
+    probation_until_=settle_until_=0;
+    dropped_once_=false;
 }
 void BitrateControl::moved(std::uint64_t now_ms,Reason reason) {
     probation_until_=0;
+    // A rise that caused this step cannot count again as fresh growth.
+    // Keep the current depth as the baseline for the next sample.
+    recent_queue_[0]=recent_queue_[(recent_next_+recent_queue_.size()-1)%recent_queue_.size()];
+    recent_count_=recent_next_=1;
     pressure_samples_=0;
     stable_since_=now_ms;
     entered_at_=now_ms;
@@ -97,7 +114,7 @@ std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::
     // A level that held this long starts over with the shortest delay, and so
     // does every level below it: carrying it means the link carries them.
     if (now_ms-entered_at_>=hold_ms)
-        for (std::size_t i=0;i<=index_;++i) retry_delay_[i]=base_retry_ms;
+        for (std::size_t i=0;i<=index_;++i) retry_delay_[i]=costlier(i)?costly_retry_ms:base_retry_ms;
     // How far the queue rose over the last few samples. A queue that is deep
     // but steady has not risen.
     double lowest=queue_ms;
@@ -110,7 +127,9 @@ std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::
     last_dropped_=dropped_bytes;
     const bool backlog=pending_ms>=pressure_pending_ms;
     const bool growing=growth>=growth_ms;
-    const bool overflow=queue_ms>=overflow_queue_ms;
+    // A steady queue after a resume can be near the limit for minutes.
+    // An absolute threshold alone would repeatedly penalize a clean link.
+    const bool overflow=queue_ms>=overflow_queue_ms && (backlog || growth>=urgent_growth_ms);
     pressure_samples_=backlog||growing ? pressure_samples_+1 : 0;
     const bool urgent=dropped || overflow || (pending_ms>=urgent_pending_ms && growth>=urgent_growth_ms);
     // A level that was just raised has not proven anything yet. Send backlog
@@ -121,11 +140,11 @@ std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::
     const auto cause=dropped?Reason::loss:overflow?Reason::overflow:backlog?Reason::backlog:Reason::queue_growth;
     if (congested && probing) {
         // A probe that failed returns to the level it came from.
-        leave(now_ms);
+        leave(now_ms,probe_from_);
         index_=probe_from_;
         moved(now_ms,Reason::probe_failed);
         last_drop_=now_ms; dropped_once_=true;
-    } else if (congested && now_ms<settle_until_ && !overflow) {
+    } else if (congested && now_ms<settle_until_ && !overflow && !dropped) {
         // The backlog of the last step is still draining. It is the same
         // event, so it costs nothing more, but the level is not clean either.
         pressure_samples_=0;
@@ -145,7 +164,7 @@ std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::
             floor_hits_=now_ms-last_floor_hit_<=floor_window_ms?floor_hits_+1:1;
             last_floor_hit_=now_ms;
             if (floor_hits_>=floor_hit_limit) {
-                leave(now_ms);
+                leave(now_ms,index_-1);
                 --index_;
                 floor_hits_=0;
                 last_drop_=now_ms; dropped_once_=true;
@@ -162,18 +181,14 @@ std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::
             // after the step settled means the step did not relieve the
             // link: go to the highest level that sends fewer packets.
             const bool chained=dropped_once_ && now_ms-last_drop_<=chain_ms;
-            leave(now_ms);
-            index_=chained&&mtu_known_?cheaper:index_-1;
+            const auto target=chained&&mtu_known_?cheaper:index_-1;
+            leave(now_ms,target);
+            index_=target;
             last_drop_=now_ms; dropped_once_=true;
             moved(now_ms,cause);
         }
     } else if (backlog || growing) {
         stable_since_=now_ms;
-    } else if (!probing && queue_ms>drain_queue_ms && now_ms-stable_since_>=drain_stable_ms && now_ms>=next_drain_) {
-        // The link is clean, but the queue a stall left behind does not drain
-        // on its own. Trim it once; raising waits for the next sample.
-        drain_=true;
-        next_drain_=now_ms+drain_interval_ms;
     } else if (index_+1<levels_.size() && now_ms>=retry_after_[index_+1] &&
         now_ms-stable_since_>=(costlier(index_+1)?costly_raise_stable_ms:raise_stable_ms)) {
         probe_from_=index_;
