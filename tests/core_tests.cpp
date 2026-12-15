@@ -2,6 +2,7 @@
 #include "avdtp/lhdc_v5.hpp"
 #include "codec/encoder.hpp"
 #include "codec/bitrate_control.hpp"
+#include "service/media_pressure.hpp"
 #include "audio/wav.hpp"
 #include "media/packetizer.hpp"
 #include "avdtp/stream.hpp"
@@ -44,6 +45,15 @@ int main() {
         require(!lhdc::target_index(targets,L""),"Multiple LHDC bindings are ambiguous");
         targets.resize(1);
         require(lhdc::target_index(targets,L"")==0,"A single paired Audio Sink can be selected automatically");
+        {
+            lhdc::MediaPressure pressure;
+            require(!pressure.update(5000,5000,140000,false,false),"Ignore isolated completion spike");
+            require(pressure.update(30076,5000,206086,true,false),"Catch accumulated transport stalls");
+            require(!pressure.update(27000,5000,157000,true,true),"Count a single pressure episode");
+            pressure.update(5000,5000,10000,false,false);
+            for (int i=0;i<3;++i) require(pressure.update(12000,5000,45000,false,false)==(i==2),"Detect repeated late packets");
+            require(pressure.episodes==2 && pressure.blocked==2 && pressure.late==5,"Pressure counter mismatch");
+        }
         using Reason=lhdc::BitrateControl::Reason;
         // Feed 100 ms samples with a constant cumulative loss counter.
         auto run=[](lhdc::BitrateControl& control,std::uint64_t from,std::uint64_t to,double queue_ms,double pending_ms,std::uint64_t dropped=0) {
@@ -69,6 +79,21 @@ int main() {
         require(run(adaptive,11100,22900,40,0)==900,"A level that failed again waits a doubled delay");
         require(adaptive.observe(23000,40,0,0)==1000,"The level is tried again after its delay");
         constexpr double near_limit=LHDC_USER_QUEUE_MS-20;
+        lhdc::BitrateControl trimmed({48000,24,1000},true,0,665);
+        trimmed.observe(100,20,0,0);
+        trimmed.observe(180,195,0,10);
+        require(trimmed.observe(200,25,49248,155)==500 && trimmed.reason()==Reason::loss,"A trim cannot hide transport pressure");
+        lhdc::BitrateControl early({48000,24,1000},true,0,665);
+        early.observe(100,20,0,0);
+        require(early.before_packet(150,20,0,90,true)==1000,"Pending age alone must not force a change");
+        require(early.before_packet(155,52,0,90,true)==500,"Near-full window must react before submission");
+        require(fixed.before_packet(2000,185,12000,190,true)==1000,"Preflight respects fixed bitrate");
+        lhdc::BitrateControl peak({48000,24,1000},true,0,665);
+        peak.observe(100,20,0,0);
+        peak.observe(165,85,0,15);
+        require(peak.observe(200,20,0,120)==500,"Keep the queue peak within a sample interval");
+        peak.reset_observations(250,1200);
+        require(peak.observe(350,20,1200,0)==500,"A reset must forget old loss");
         lhdc::BitrateControl blocked({48000,24,1000},true,0,665);
         blocked.observe(100,20,0,0);
         require(blocked.observe(200,50,0,133.7)==500,"A full send window and rising PCM must reduce packet rate immediately");

@@ -33,6 +33,9 @@ public:
     std::uint32_t observe(std::uint64_t now_ms,double queue_ms,std::uint64_t dropped_bytes,double pending_ms);
     // Why the last change of bitrate() happened.
     Reason reason() const { return reason_; }
+    // Called only between whole packets, before encoding can block on a full send window.
+    std::uint32_t before_packet(std::uint64_t now_ms,double queue_ms,std::uint64_t dropped_bytes,
+                                double pending_ms,bool near_full);
     // Snapshot cumulative loss when resuming or changing settings.
     void reset_observations(std::uint64_t now_ms,std::uint64_t dropped_bytes);
     static const char* name(Reason reason);
@@ -65,7 +68,9 @@ private:
     // before this time.
     std::uint64_t settle_until_=0;
     unsigned pressure_samples_=0;
-    double max_pending_ms_=0;
+    double max_pending_ms_=0,peak_queue_ms_=0;
+    std::uint32_t sample(std::uint64_t now_ms,double queue_ms,std::uint64_t dropped_bytes,
+                         double pending_ms,bool near_full);
     // The PCM queue depth of the last few samples, to tell a growing queue
     // from a deep one.
     std::array<double,3> recent_queue_{};

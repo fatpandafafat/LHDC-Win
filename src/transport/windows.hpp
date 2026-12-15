@@ -33,7 +33,7 @@ void inspect_connection(std::uint64_t address);
 bool bluetooth_connected(std::uint64_t address);
 struct SendTiming {
     std::int64_t submit_us=0,wait_us=0,completion_us=0,pending_age_us=0;
-    bool pending=false;
+    bool pending=false,window_blocked=false;
 };
 class Transport {
 public:
@@ -48,7 +48,7 @@ public:
         const SendTiming& timing() const { return timing_; }
     private:
         friend class Transport;
-        PendingSend(HANDLE handle,std::vector<std::uint8_t> input);
+        PendingSend(HANDLE handle,std::size_t capacity);
         HANDLE handle_;
         std::vector<std::uint8_t> input_;
         OVERLAPPED overlapped_{};
@@ -64,7 +64,8 @@ public:
     void open(ULONG channel=LHDC_CHANNEL_SIGNAL);
     void close(ULONG channel=LHDC_CHANNEL_SIGNAL);
     SendTiming send(std::span<const std::uint8_t> bytes,ULONG channel=LHDC_CHANNEL_SIGNAL);
-    std::unique_ptr<PendingSend> begin_send(std::span<const std::uint8_t> bytes,ULONG channel);
+    std::unique_ptr<PendingSend> prepare_send(ULONG channel);
+    void begin_send(PendingSend& request,std::span<const std::uint8_t> bytes,ULONG channel);
     std::vector<std::uint8_t> receive(ULONG channel=LHDC_CHANNEL_SIGNAL,DWORD timeout_ms=10000);
     void cancel_pending();
     void audio_present(bool present);

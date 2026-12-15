@@ -1,5 +1,7 @@
 # Windows LHDC
 
+EncoDeck 用户可从 [r29 组件发布页](https://github.com/fatpandafafat/LHDC-Win/releases/tag/lhdc-v0.8.8-r29) 下载 Windows x64 运行包。[r29 高码率播放说明](docs/r29-media-recovery.md)包含拥塞恢复策略、日志解读和离线测试范围。驱动使用测试签名，尚未验证 r29 在耳机和蓝牙鼠标共用时的听感。
+
 面向 Windows 11 22H2 及以后版本（构建号 22621+）的 x64 LHDC V5 播放驱动与控制面板。0.8.8 提供通用播放模式：按已配对的蓝牙 Audio Sink 选择耳机，安装时验证其真实 LHDC V5 能力，不再按品牌、VID/PID 或耳机名称限制播放。一次只管理一台 LHDC 耳机。
 
 0.8.8 针对 Free4 日志增加受限的配置读回兼容，区分精确配置与原样返回的能力集合；Free4 媒体建连和播放仍待实机验证。安装前检查改为明确的中文提示，说明第三方驱动绑定、测试签名模式或 HVCI 加载条件问题。

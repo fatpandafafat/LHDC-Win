@@ -131,10 +131,29 @@ int main() {
             const auto deadline=Clock::now()+std::chrono::seconds(1);
             while(!reader.stats().finished) { require(Clock::now()<deadline,"Dropped frame accounting did not finish");std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
             const auto stats=reader.stats();
-            constexpr auto removed=(lhdc::pcm_queue_duration_ms+10-lhdc::pcm_recovery_retained_ms)*48;
+            constexpr auto removed=(lhdc::pcm_recovery_headroom_ms+10)*48;
+            require(stats.soft_trims==1 && !stats.deep_trims,"Isolated overflow must keep recent audio");
             require(stats.discarded_bytes==removed*6 && stats.discarded_frames==removed,"PCM gaps account for removed source frames, not elapsed polling time");
             std::vector<std::uint8_t> block(2880);std::uint64_t discarded=0;
             require(reader.pop(block,&discarded) && discarded==removed,"Each consumed block carries its corresponding PCM discontinuity");
+        }
+        {
+            unsigned reads=0;
+            constexpr auto duration=lhdc::pcm_queue_duration_ms+lhdc::pcm_recovery_headroom_ms+20;
+            lhdc::PcmReader reader([&](std::size_t) {
+                auto state=source.initial;
+                if(++reads<=duration/10) return lhdc::DirectPcmChunk{state,std::vector<std::uint8_t>(2880,1)};
+                state.Running=0;return lhdc::DirectPcmChunk{state,{}};
+            },[]{},source.initial,{48000,24,500});
+            const auto deadline=Clock::now()+std::chrono::seconds(1);
+            while(!reader.stats().finished) {
+                require(Clock::now()<deadline,"Repeated overflow timed out");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const auto stats=reader.stats();
+            require(stats.soft_trims==1 && stats.deep_trims==1,"Repeated overflow must restore low latency");
+            require(stats.queue.queued==lhdc::pcm_recovery_retained_ms*288 &&
+                    stats.discarded_bytes+stats.queue.queued==duration*288,"Recovery must preserve the PCM timeline");
         }
         for(const bool overflow:{false,true}) {
             unsigned reads=0,resets=0;

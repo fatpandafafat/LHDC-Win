@@ -45,8 +45,53 @@ struct Link {
             }};
     }
 };
+struct FakeSend {
+    bool used=false,done=false;
+    unsigned sequence=0;
+    unsigned* retired=nullptr;
+    lhdc::SendTiming timing() const { return {}; }
+    bool completed() const { return done; }
+    std::int64_t pending_age_us() const { return done?0:85000; }
+    lhdc::SendTiming wait(DWORD timeout) {
+        require(used && timeout==500 && sequence==*retired,"Retire exactly once in FIFO order");
+        ++*retired;
+        used=false;
+        return {};
+    }
+};
+static void test_send_window() {
+    lhdc::SendWindow<FakeSend> window;
+    std::vector<FakeSend*> slots;
+    unsigned sent=0,retired=0;
+    window.prepare([&]{
+        auto p=std::make_unique<FakeSend>();
+        p->retired=&retired;
+        slots.push_back(p.get());
+        return p;
+    });
+    auto submit=[&](FakeSend& req) {
+        require(!req.used,"Reused an active request");
+        req.used=true;req.done=false;req.sequence=sent++;
+    };
+    rejects([&]{window.send(48000,240,[](auto&){throw std::runtime_error("submission failed");});},
+            "Failed submission must propagate");
+    for(unsigned i=0;i<20;++i) window.send(48000,240,submit);
+    slots[1]->done=true;
+    require(window.pressure(48000).near_full && retired==0,"Keep oldest in-flight request");
+    require(window.send(48000,240,submit).window_blocked && retired==2,"Retire completed prefix after blocking");
+    for(unsigned i=0;i<10000;++i) {
+        if (i%7==0) slots[retired%slots.size()]->done=true;
+        window.send(48000,i%2?240:480,submit);
+        require(sent-retired<=20,"Mixed window exceeded the audio budget");
+    }
+    window.drain();
+    require(sent==retired && slots.size()==LHDC_MEDIA_SEND_WINDOW_MAX && !window.pressure(48000).near_full,
+            "Pool must drain without additional allocation");
+    window.clear();
+}
 int main() {
     try {
+        test_send_window();
         {
             Link link;auto protocol=link.protocol();
             link.incoming={av::unhex("030812"),av::unhex("120a")};

@@ -87,7 +87,7 @@ void BitrateControl::reset_observations(std::uint64_t now_ms,std::uint64_t dropp
     last_sample_=stable_since_=entered_at_=now_ms;
     last_dropped_=dropped_bytes;
     recent_count_=recent_next_=0;
-    max_pending_ms_=0;
+    max_pending_ms_=peak_queue_ms_=0;
     pressure_samples_=floor_hits_=0;
     probation_until_=settle_until_=0;
     dropped_once_=false;
@@ -105,25 +105,40 @@ void BitrateControl::moved(std::uint64_t now_ms,Reason reason) {
     reason_=reason;
 }
 std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::uint64_t dropped_bytes,double pending_ms) {
+    return sample(now_ms,queue_ms,dropped_bytes,pending_ms,false);
+}
+std::uint32_t BitrateControl::before_packet(std::uint64_t now_ms,double queue_ms,std::uint64_t dropped_bytes,
+                                             double pending_ms,bool near_full) {
+    return sample(now_ms,queue_ms,dropped_bytes,pending_ms,near_full);
+}
+std::uint32_t BitrateControl::sample(std::uint64_t now_ms,double queue_ms,std::uint64_t dropped_bytes,
+                                     double pending_ms,bool near_full) {
     if (!adaptive_) return bitrate();
     max_pending_ms_=std::max(max_pending_ms_,pending_ms);
-    if (now_ms-last_sample_<sample_interval_ms) return bitrate();
+    peak_queue_ms_=std::max(peak_queue_ms_,queue_ms);
+    const bool dropped=dropped_bytes>last_dropped_;
+    double lowest=queue_ms;
+    for (std::size_t i=0;i<recent_count_;++i) lowest=std::min(lowest,recent_queue_[i]);
+    // The reader may have trimmed the queue since the peak. Only combine
+    // a transient peak with independent evidence of transport pressure.
+    const bool rising=peak_queue_ms_-lowest>=growth_ms;
+    const bool early=near_full && pending_ms>=80 && (dropped || rising);
+    const bool severe=early || (max_pending_ms_>=urgent_pending_ms && (dropped || rising));
+    const bool emergency=severe && mtu_known_ && cheaper_level(index_)<index_;
+    if (!emergency && now_ms-last_sample_<sample_interval_ms) return bitrate();
     last_sample_=now_ms;
     pending_ms=max_pending_ms_;
-    max_pending_ms_=0;
+    max_pending_ms_=peak_queue_ms_=0;
     // A level that held this long starts over with the shortest delay, and so
     // does every level below it: carrying it means the link carries them.
     if (now_ms-entered_at_>=hold_ms)
         for (std::size_t i=0;i<=index_;++i) retry_delay_[i]=costlier(i)?costly_retry_ms:base_retry_ms;
     // How far the queue rose over the last few samples. A queue that is deep
     // but steady has not risen.
-    double lowest=queue_ms;
-    for (std::size_t i=0;i<recent_count_;++i) lowest=std::min(lowest,recent_queue_[i]);
     const auto growth=queue_ms-lowest;
     recent_queue_[recent_next_]=queue_ms;
     recent_next_=(recent_next_+1)%recent_queue_.size();
     recent_count_=std::min(recent_count_+1,recent_queue_.size());
-    const bool dropped=dropped_bytes>last_dropped_;
     last_dropped_=dropped_bytes;
     const bool backlog=pending_ms>=pressure_pending_ms;
     const bool growing=growth>=growth_ms;
@@ -135,7 +150,7 @@ std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::
     // A full transmit window plus rising PCM means a smaller one-frame
     // packet may arrive too late to prevent an overflow. Skip equal-cost
     // rates, including during settling. A delayed completion alone is common.
-    if (mtu_known_ && pending_ms>=urgent_pending_ms && growth>=growth_ms) {
+    if (emergency) {
         const auto cheaper=cheaper_level(index_);
         if (cheaper<index_) {
             leave(now_ms,cheaper);

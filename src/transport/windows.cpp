@@ -395,7 +395,8 @@ void Transport::close(ULONG channel) {
     ioctl(IOCTL_LHDC_CLOSE,&input,sizeof(input),nullptr,0);
     connected_[index]=false;
 }
-Transport::PendingSend::PendingSend(HANDLE handle,std::vector<std::uint8_t> input):handle_(handle),input_(std::move(input)) {
+Transport::PendingSend::PendingSend(HANDLE handle,std::size_t capacity):handle_(handle) {
+    input_.reserve(sizeof(LHDC_SDU_HEADER)+capacity);
     overlapped_.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if (!overlapped_.hEvent) win_error("Send event");
 }
@@ -446,27 +447,39 @@ SendTiming Transport::PendingSend::wait(DWORD timeout_ms) {
     if (!completed) throw WindowsError("Send completion",completion_error);
     return timing_;
 }
-std::unique_ptr<Transport::PendingSend> Transport::begin_send(std::span<const std::uint8_t> bytes,ULONG channel) {
+std::unique_ptr<Transport::PendingSend> Transport::prepare_send(ULONG channel) {
+    const auto index=channel_index(channel);
+    if (!connected_[index]) throw std::logic_error("Cannot prepare send on a closed channel");
+    return std::unique_ptr<PendingSend>(new PendingSend(handle_,out_mtu_[index]));
+}
+void Transport::begin_send(PendingSend& request,std::span<const std::uint8_t> bytes,ULONG channel) {
     const auto index=channel_index(channel);
     if (!connected_[index] || bytes.empty() || bytes.size()>out_mtu_[index]) throw std::invalid_argument("SDU exceeds channel MTU or channel is closed");
-    std::vector<std::uint8_t> input(sizeof(LHDC_SDU_HEADER)+bytes.size());
+    if (request.active_ || request.handle_!=handle_) throw std::logic_error("Send request unavailable");
+    // wait() must have consumed the previous completion before recycling its storage.
+    const auto event=request.overlapped_.hEvent;
+    if (!ResetEvent(event)) win_error("Send event reset");
+    request.overlapped_={};
+    request.overlapped_.hEvent=event;
+    request.timing_={};
+    auto& input=request.input_;
+    input.resize(sizeof(LHDC_SDU_HEADER)+bytes.size());
     LHDC_SDU_HEADER header{{static_cast<ULONG>(input.size()),LHDC_ABI_VERSION},channel,static_cast<ULONG>(bytes.size())};
     std::memcpy(input.data(),&header,sizeof(header));
     std::memcpy(input.data()+sizeof(header),bytes.data(),bytes.size());
-    auto request=std::unique_ptr<PendingSend>(new PendingSend(handle_,std::move(input)));
     DWORD transferred=0;
-    const auto started=std::chrono::steady_clock::now();
-    request->submitted_=started;
-    const auto completed=DeviceIoControl(handle_,IOCTL_LHDC_SEND,request->input_.data(),static_cast<DWORD>(request->input_.size()),nullptr,0,&transferred,&request->overlapped_);
+    request.submitted_=std::chrono::steady_clock::now();
+    const auto completed=DeviceIoControl(handle_,IOCTL_LHDC_SEND,input.data(),static_cast<DWORD>(input.size()),nullptr,0,&transferred,&request.overlapped_);
     const auto error=completed ? ERROR_SUCCESS : GetLastError();
-    request->timing_.submit_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count();
+    request.timing_.submit_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-request.submitted_).count();
     if (!completed && error!=ERROR_IO_PENDING) throw WindowsError("Send submission",error);
-    request->active_=!completed;
-    request->timing_.pending=!completed;
-    return request;
+    request.active_=!completed;
+    request.timing_.pending=!completed;
 }
 SendTiming Transport::send(std::span<const std::uint8_t> bytes,ULONG channel) {
-    return begin_send(bytes,channel)->wait();
+    auto request=prepare_send(channel);
+    begin_send(*request,bytes,channel);
+    return request->wait();
 }
 std::vector<std::uint8_t> Transport::receive(ULONG channel,DWORD timeout_ms) {
     const auto index=channel_index(channel);

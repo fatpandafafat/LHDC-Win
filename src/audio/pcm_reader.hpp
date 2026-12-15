@@ -11,13 +11,15 @@ namespace lhdc {
 inline constexpr unsigned pcm_queue_duration_ms=LHDC_USER_QUEUE_MS;
 inline constexpr unsigned pcm_kernel_limit_ms=120;
 inline constexpr unsigned pcm_preroll_ms=20;
+// A single overflow leaves room for two maximum-size (20 ms) reads.
+inline constexpr unsigned pcm_recovery_headroom_ms=40;
 inline constexpr unsigned pcm_recovery_retained_ms=30;
 struct PcmReadStats {
     LHDC_PCM_STATE state{};
     QueueStats queue;
     bool finished=false,epoch_changed=false;
     std::uint64_t kernel_dropped_bytes=0,discarded_bytes=0,overrun_recoveries=0,latency_recoveries=0;
-    std::uint64_t discarded_frames=0;
+    std::uint64_t discarded_frames=0,soft_trims=0,deep_trims=0;
     std::int64_t max_read_gap_us=0,max_read_us=0;
     std::chrono::steady_clock::time_point last_input=std::chrono::steady_clock::now();
     std::uint64_t dropped_bytes() const { return kernel_dropped_bytes+discarded_bytes; }
@@ -37,7 +39,7 @@ private:
     Read read_;
     std::function<void()> reset_;
     const LHDC_PCM_STATE initial_;
-    const std::size_t frame_bytes_,capacity_,retained_bytes_,read_frames_;
+    const std::size_t frame_bytes_,capacity_,soft_bytes_,retained_bytes_,read_frames_;
     PcmConverter converter_;
     PcmQueue queue_;
     mutable std::mutex mutex_;

@@ -67,6 +67,11 @@ def summarize(session):
           f"recoveries={total} per_min={total / seconds * 60:.2f} "
           f"discarded_ms={last['discarded_pcm_bytes_total'] / pcm_bytes_per_ms:.0f} send_stalls={last['send_stalls']}")
     print("   kbps:", distribution([report["kbps"] for report in reports]))
+    if "pressure_episodes" in last:
+        print(f"   pressure episodes={last['pressure_episodes']} blocked_packets={last.get('window_blocked_packets', 0)} "
+              f"late_packets={last.get('late_packets', 0)} soft_trims={last.get('pcm_soft_trims', 0)} "
+              f"deep_trims={last.get('pcm_deep_trims', 0)} "
+              f"max_submit_gap_ms={max(r.get('window_submit_gap_us', 0) for r in reports) / 1000:.1f}")
     queue = [report["queue_ms"] for report in reports]
     age = [report["pending_age_us"] / 1000 for report in reports]
     print(f"   queue_ms p50={percentile(queue, .5):.0f} p95={percentile(queue, .95):.0f} max={max(queue):.0f}; "

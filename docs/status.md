@@ -1,5 +1,9 @@
 # 验证状态
 
+## 0.8.8-r29（2026-12-15）
+
+Windows x64 Release 构建和全部 12 项 CTest 通过。模拟请求覆盖 10,000 次单帧与双帧混合发送、乱序完成和失败后的复用。尚未安装或进行耳机播放测试。详见 [r29 验证范围和日志指标](r29-media-recovery.md)。
+
 ## 0.8.8-r25：自适应码率、多设备连接、断开时暂停（已构建与单测，尚未实机验证）
 
 详见 [r25-adaptive-multipoint-disconnect.md](r25-adaptive-multipoint-disconnect.md)。

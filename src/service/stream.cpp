@@ -1,5 +1,6 @@
 #include "stream.hpp"
 #include "progress_log.hpp"
+#include "media_pressure.hpp"
 #include "status.hpp"
 #include "codec/bitrate_control.hpp"
 #include <sstream>
@@ -212,8 +213,29 @@ public:
         wake_.notify_all();
         worker_.join();
     }
+    void publish(Profile profile,unsigned bitrate) {
+        {
+            std::lock_guard lock(mutex_);
+            pending_=Publication{profile,bitrate};
+        }
+        wake_.notify_one();
+    }
     Snapshot snapshot() const { std::lock_guard lock(mutex_); return latest_; }
 private:
+    struct Publication { Profile profile; unsigned bitrate; };
+    std::optional<Publication> pending_,published_;
+    void write_status(const Publication& next) {
+        if (!next.bitrate) publish_active_bitrate(0);
+        else {
+            const auto& p=next.profile;
+            const bool starting=!published_ || !published_->bitrate;
+            if (starting || p.sample_rate!=published_->profile.sample_rate || p.bits!=published_->profile.bits)
+                publish_active_format(p.sample_rate,p.bits);
+            if (starting || p.kbps!=published_->profile.kbps) publish_active_ceiling(p.kbps);
+            if (starting || next.bitrate!=published_->bitrate) publish_active_bitrate(next.bitrate);
+        }
+        published_=next;
+    }
     void run(std::stop_token stop) {
         // The spatial policy is a COM call, so this thread needs an apartment.
         std::optional<ComApartment> apartment;
@@ -246,7 +268,22 @@ private:
                 latest_.max_spatial_us=std::max(latest_.max_spatial_us,spatial_us);
             }
             std::unique_lock lock(mutex_);
-            wake_.wait_for(lock,stop,std::chrono::seconds(1),[]{ return false; });
+            // Status changes must not trigger additional driver or COM polls.
+            const auto next_poll=std::chrono::steady_clock::now()+std::chrono::seconds(1);
+            while (!stop.stop_requested() && std::chrono::steady_clock::now()<next_poll) {
+                if (!wake_.wait_until(lock,stop,next_poll,[this]{ return pending_.has_value(); })) break;
+                const auto next=*pending_;
+                pending_.reset();
+                lock.unlock();
+                try { write_status(next); }
+                catch (...) {
+                    published_.reset();
+                    lock.lock();
+                    latest_.settings_error=std::current_exception();
+                    break;
+                }
+                lock.lock();
+            }
         }
     }
     static std::int64_t elapsed(std::chrono::steady_clock::time_point start) {
@@ -391,9 +428,6 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
     started=pace_origin(); auto report=std::chrono::steady_clock::now();
     std::vector<std::uint8_t> block(encoder.block_bytes());
     bitrate_control=BitrateControl(profile,adaptive,clock_ms(),payload_mtu);
-    publish_active_bitrate(encoder.bitrate());
-    publish_active_ceiling(profile.kbps);
-    publish_active_format(profile.sample_rate,profile.bits);
     played=true;
     std::osyncstream(std::cout) << "{\"event\":\"direct_audio_started\",\"source\":\"WaveRT\",\"sample_rate\":" << profile.sample_rate << ",\"bits\":" << profile.bits << ",\"kbps\":" << encoder.bitrate()
         << ",\"ceiling_kbps\":"<<profile.kbps<<",\"adaptive_bitrate\":"<<(adaptive?"true":"false")
@@ -402,6 +436,19 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         << ",\"media_send_window\":" << LHDC_MEDIA_SEND_WINDOW << ",\"resampling\":false}" << std::endl;
     ProgressLog progress(std::cout);
     StreamHousekeeping housekeeping(session,quality,adaptive,revision);
+    housekeeping.publish(profile,encoder.bitrate());
+    MediaPressure pressure;
+    std::uint64_t previous_recoveries=0;
+    auto apply_bitrate=[&](unsigned desired,double queue_ms,std::int64_t age_us,std::uint64_t dropped) {
+        if(desired==encoder.bitrate()) return;
+        const auto previous=encoder.bitrate();
+        encoder.set_bitrate(desired);
+        housekeeping.publish(profile,desired);
+        std::osyncstream(std::cout)<<"{\"event\":\"codec_bitrate_changed\",\"previous_kbps\":"<<previous
+            <<",\"kbps\":"<<desired<<",\"adaptive_bitrate\":"<<(adaptive?"true":"false")
+            <<",\"reason\":\""<<BitrateControl::name(bitrate_control.reason())<<"\""
+            <<",\"queue_ms\":"<<queue_ms<<",\"pending_age_us\":"<<age_us<<",\"dropped_bytes_total\":"<<dropped<<",\"restart\":false}"<<std::endl;
+    };
     // Session maxima hide when a stall happened; these reset every report so
     // a recovery can be matched to the second it occurred in.
     std::int64_t window_send_us=0,window_pending_age_us=0;
@@ -466,7 +513,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
             if (session.peer_suspended() && !peer_hold) {
                 peer_hold=true; peer_quiet_seen=false; peer_since=block_at; suspended_at=block_at;
                 ++peer_suspensions;
-                publish_active_bitrate(0);
+                housekeeping.publish(profile,0);
             }
             if (peer_hold && !audible && block_at-std::max(last_audible,peer_since)>=peer_quiet) peer_quiet_seen=true;
             if (audible) last_audible=block_at;
@@ -494,9 +541,9 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
             bitrate_control.reset_observations(clock_ms(),reader.stats().dropped_bytes());
             started=pace_origin();
             previous_duration={};
-            publish_active_bitrate(encoder.bitrate());
-            publish_active_ceiling(profile.kbps);
-            publish_active_format(profile.sample_rate,profile.bits);
+            pressure.reset();
+            previous_recoveries=reader.stats().recoveries();
+            housekeeping.publish(profile,encoder.bitrate());
         } else if (audible) {
             last_audible=block_at;
         } else if (suspend_on_silence && block_at-last_audible>=silence_suspend) {
@@ -504,10 +551,21 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
             ++suspensions;
             suspended_at=block_at;
             suspended_samples=encoder.block_samples();
-            publish_active_bitrate(0);
+            housekeeping.publish(profile,0);
             std::osyncstream(std::cout)<<"{\"event\":\"media_suspended\",\"reason\":\"silence\",\"silent_ms\":"
                 <<std::chrono::duration_cast<std::chrono::milliseconds>(block_at-last_audible).count()<<"}"<<std::endl;
             continue;
+        }
+        // A partially buffered SDU must finish at its original bitrate.
+        if (adaptive && !encoder.buffered_samples()) {
+            const auto preflight=session.pressure();
+            if (preflight.near_full) {
+                const auto current=reader.stats();
+                const double depth=1000.0*current.queue.queued/byte_rate;
+                const auto desired=bitrate_control.before_packet(clock_ms(),depth,current.dropped_bytes(),
+                                                                 preflight.age_us/1000.0,true);
+                apply_bitrate(desired,depth,preflight.age_us,current.dropped_bytes());
+            }
         }
         const auto encode_started=std::chrono::steady_clock::now();
         const auto packet=encoder.encode(block);
@@ -522,10 +580,17 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         const auto timing=session.send(sdu,packet.frames*encoder.block_samples());
         const auto send_us=elapsed_us(send_started);
         const auto submitted=std::chrono::steady_clock::now();
-        if (previous_duration.count()) {
-            const auto gap=std::chrono::duration_cast<std::chrono::microseconds>(submitted-previous_submit).count();
-            window_gap_us=std::max(window_gap_us,gap);
+        const auto gap=previous_duration.count()?std::chrono::duration_cast<std::chrono::microseconds>(submitted-previous_submit).count():0;
+        window_gap_us=std::max(window_gap_us,gap);
+        const auto after_send=reader.stats();
+        if (pressure.update(gap,std::chrono::duration_cast<std::chrono::microseconds>(previous_duration).count(),
+                            timing.pending_age_us,timing.window_blocked,after_send.recoveries()>previous_recoveries)) {
+            std::osyncstream(std::cout)<<"{\"event\":\"media_pressure\",\"packet\":"<<(packets+1)
+                <<",\"gap_us\":"<<gap<<",\"pending_age_us\":"<<timing.pending_age_us
+                <<",\"queue_ms\":"<<1000.0*after_send.queue.queued/byte_rate
+                <<",\"recoveries\":"<<after_send.recoveries()<<"}"<<std::endl;
         }
+        previous_recoveries=after_send.recoveries();
         previous_submit=submitted;
         previous_duration=std::chrono::nanoseconds(packet.frames*encoder.block_samples()*1000000000ull/profile.sample_rate);
         max_send_us=std::max(max_send_us,send_us);
@@ -565,9 +630,9 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
                 adaptive=requested_adaptive;
                 const auto changed_at=clock_ms();
                 bitrate_control=BitrateControl(selected,adaptive,changed_at,payload_mtu);
-                bitrate_control.reset_observations(changed_at,reader.stats().dropped_bytes());
+                bitrate_control.reset_observations(changed_at,after_send.dropped_bytes());
                 profile=selected; quality=requested;
-                publish_active_ceiling(profile.kbps);
+                housekeeping.publish(profile,encoder.bitrate());
                 std::osyncstream(std::cout)<<"{\"event\":\"codec_bitrate_settings\",\"ceiling_kbps\":"<<profile.kbps
                     <<",\"adaptive_bitrate\":"<<(adaptive?"true":"false")<<"}"<<std::endl;
             }
@@ -598,6 +663,8 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
                 << ",\"kernel_dropped_bytes_total\":"<<capture.kernel_dropped_bytes<<",\"discarded_pcm_bytes_total\":"<<capture.discarded_bytes
                 << ",\"max_send_us\":" << max_send_us << ",\"max_submit_us\":"<<max_submit_us<<",\"max_io_wait_us\":"<<max_io_wait_us<<",\"max_completion_us\":"<<max_completion_us
                 << ",\"pending_age_us\":"<<timing.pending_age_us<<",\"max_pending_age_us\":"<<max_pending_age_us
+                <<",\"pressure_episodes\":"<<pressure.episodes<<",\"window_blocked_packets\":"<<pressure.blocked<<",\"late_packets\":"<<pressure.late
+                <<",\"pcm_soft_trims\":"<<capture.soft_trims<<",\"pcm_deep_trims\":"<<capture.deep_trims
                 << ",\"send_stalls\":"<<send_stalls<<",\"max_hfp_check_us\":"<<max_hfp_check_us<<",\"max_read_gap_us\":" << capture.max_read_gap_us << ",\"max_read_us\":" << capture.max_read_us
                 << ",\"acl_mode\":" << (link_known?link.AclMode:0u)
                 << ",\"inflight_brbs\":" << (link_known?link.InflightBrbs:0u)
@@ -619,19 +686,9 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
             max_report_us=std::max(max_report_us,elapsed_us(report_started));
             report=std::chrono::steady_clock::now();
         }
-        const auto feedback=reader.stats();
-        const auto queue_ms=1000.0*feedback.queue.queued/byte_rate;
-        const auto desired=bitrate_control.observe(clock_ms(),queue_ms,feedback.dropped_bytes(),timing.pending_age_us/1000.0);
-        if(desired!=encoder.bitrate()) {
-            const auto previous=encoder.bitrate();
-            encoder.set_bitrate(desired);
-            publish_active_bitrate(desired);
-            publish_active_format(profile.sample_rate,profile.bits);
-            std::osyncstream(std::cout)<<"{\"event\":\"codec_bitrate_changed\",\"previous_kbps\":"<<previous
-                <<",\"kbps\":"<<desired<<",\"adaptive_bitrate\":"<<(adaptive?"true":"false")
-                <<",\"reason\":\""<<BitrateControl::name(bitrate_control.reason())<<"\""
-                <<",\"queue_ms\":"<<queue_ms<<",\"pending_age_us\":"<<timing.pending_age_us<<",\"dropped_bytes_total\":"<<feedback.dropped_bytes()<<",\"restart\":false}"<<std::endl;
-        }
+        const auto queue_ms=1000.0*after_send.queue.queued/byte_rate;
+        const auto desired=bitrate_control.observe(clock_ms(),queue_ms,after_send.dropped_bytes(),timing.pending_age_us/1000.0);
+        apply_bitrate(desired,queue_ms,timing.pending_age_us,after_send.dropped_bytes());
     }
     reader.stop();
     housekeeping.stop();
@@ -646,6 +703,8 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         << ",\"max_read_gap_us\":"<<capture.max_read_gap_us
         << ",\"max_send_us\":"<<max_send_us<<",\"max_submit_us\":"<<max_submit_us<<",\"max_io_wait_us\":"<<max_io_wait_us<<",\"max_completion_us\":"<<max_completion_us
         << ",\"max_pending_age_us\":"<<max_pending_age_us
+        <<",\"pressure_episodes\":"<<pressure.episodes<<",\"window_blocked_packets\":"<<pressure.blocked<<",\"late_packets\":"<<pressure.late
+        <<",\"pcm_soft_trims\":"<<capture.soft_trims<<",\"pcm_deep_trims\":"<<capture.deep_trims
         << ",\"send_stalls\":"<<send_stalls<<",\"max_hfp_check_us\":"<<max_hfp_check_us
         << ",\"silence_suspensions\":"<<suspensions<<",\"peer_suspensions\":"<<peer_suspensions<<",\"refused_resumes\":"<<refused_resumes
         << ",\"pending_signal\":" << finished.pending_signal << ",\"pending_media\":" << finished.pending_media

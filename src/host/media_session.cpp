@@ -7,7 +7,6 @@
 #include <chrono>
 namespace av=lhdc::avdtp;
 namespace lhdc {
-constexpr DWORD media_send_timeout_ms=500;
 constexpr DWORD monitor_poll_ms=50;
 static void cleanup_error(const char* event,const std::exception& error) {
     std::osyncstream(std::cerr) << "{\"event\":" << json_string(event) << ",\"message\":" << json_string(error.what()) << "}" << std::endl;
@@ -98,6 +97,7 @@ void MediaSession::close_prepared() {
     finished_=true;
 }
 void MediaSession::start(std::uint32_t block_samples) {
+    window_.prepare([this]{ return transport_.prepare_send(LHDC_CHANNEL_MEDIA); });
     stream_->media_ready(); stream_->start();
     std::osyncstream(std::cout) << "{\"event\":\"stream_started\",\"sample_rate\":" << profile_.sample_rate << ",\"bits\":" << profile_.bits
         << ",\"target_kbps\":" << profile_.kbps << ",\"block_samples\":" << block_samples << "}\n";
@@ -156,18 +156,8 @@ bool MediaSession::request(Request request) {
     check();
     return result;
 }
-SendTiming MediaSession::retire_media() {
-    auto& packet=pending_media_.front();
-    const auto timing=packet.request->wait(media_send_timeout_ms);
-    pending_samples_-=packet.samples;
-    pending_media_.pop_front();
-    return timing;
-}
-void MediaSession::drain_media() {
-    while (!pending_media_.empty()) retire_media();
-}
 void MediaSession::suspend_media() {
-    drain_media();
+    window_.drain();
     request(Request::suspend);
 }
 bool MediaSession::resume_media() {
@@ -185,27 +175,9 @@ bool MediaSession::supports_bitrate(Profile profile) const {
 }
 SendTiming MediaSession::send(std::span<const std::uint8_t> sdu,std::uint32_t samples) {
     check();
-    SendTiming timing;
-    // Retire in RTP order. The negotiated ceiling can be twice the current
-    // bitrate, so a byte budget would grow just when the link is struggling.
-    // Retire the completed prefix promptly. The first unfinished request
-    // is the oldest, even if later transfers completed out of order.
-    while (!pending_media_.empty()) {
-        const auto& head=*pending_media_.front().request;
-        if (!media_window_full(pending_media_.size(),pending_samples_,profile_.sample_rate) &&
-            !head.completed()) break;
-        const auto retired=retire_media();
-        timing.wait_us+=retired.wait_us;
-        timing.completion_us+=retired.completion_us;
-        timing.pending_age_us=std::max(timing.pending_age_us,retired.pending_age_us);
-        timing.pending=timing.pending || retired.pending;
-    }
-    auto request=transport_.begin_send(sdu,LHDC_CHANNEL_MEDIA);
-    timing.submit_us=request->timing().submit_us;
-    timing.pending=timing.pending || request->timing().pending;
-    pending_media_.push_back({std::move(request),samples});
-    pending_samples_+=samples;
-    timing.pending_age_us=std::max(timing.pending_age_us,pending_media_.front().request->pending_age_us());
+    const auto timing=window_.send(profile_.sample_rate,samples,[&](auto& request){
+        transport_.begin_send(request,sdu,LHDC_CHANNEL_MEDIA);
+    });
     sent_bytes_+=sdu.size();
     return timing;
 }
@@ -221,7 +193,7 @@ void MediaSession::stop_monitor() {
     monitor_.join();
 }
 SessionCompletion MediaSession::finish() {
-    drain_media();
+    window_.drain();
     volume_.reset();
     stop_monitor();
     if (monitor_error_) std::rethrow_exception(monitor_error_);
@@ -242,7 +214,7 @@ SessionCompletion MediaSession::finish() {
 MediaSession::~MediaSession() {
     volume_.reset();
     stop_monitor();
-    pending_media_.clear();
+    window_.clear();
     if (finished_) return;
     if (monitor_error_) {
         try { std::rethrow_exception(monitor_error_); } catch (const std::exception& error) { cleanup_error("signalling_monitor_failed",error); }

@@ -13,6 +13,7 @@ PcmReader::PcmReader(Read read,std::function<void()> reset,const LHDC_PCM_STATE&
     :read_(std::move(read)),reset_(std::move(reset)),initial_(initial),
      frame_bytes_(2*(output.bits/8)),
      capacity_(static_cast<std::size_t>(output.sample_rate)*frame_bytes_*pcm_queue_duration_ms/1000),
+     soft_bytes_(static_cast<std::size_t>(output.sample_rate)*(pcm_queue_duration_ms-pcm_recovery_headroom_ms)/1000*frame_bytes_),
      retained_bytes_(static_cast<std::size_t>(output.sample_rate)*frame_bytes_*pcm_recovery_retained_ms/1000),
      read_frames_(std::min(16384u/initial.BlockAlign,initial.SampleRate/50)),
      converter_(initial.SampleRate,initial.Bits,initial.FloatingPoint!=0,output),queue_(capacity_,frame_bytes_) {
@@ -43,6 +44,7 @@ void PcmReader::run(std::stop_token stop) {
         AudioTask priority;
         Pacer poll;
         auto last_read=Clock::now();
+        Clock::time_point deep_until{};
         while(!stop.stop_requested()) {
             const auto started=Clock::now();
             const auto gap_us=elapsed_us(last_read);last_read=started;
@@ -61,6 +63,7 @@ void PcmReader::run(std::stop_token stop) {
             stats_.max_read_us=std::max(stats_.max_read_us,read_us);
             if(changed) { stats_.epoch_changed=true;stats_.finished=true;return; }
             if(overrun || stale) {
+                deep_until={};
                 const auto queued_discarded=queue_.trim(0);
                 stats_.kernel_dropped_bytes+=chunk.state.DroppedBytes;
                 stats_.discarded_bytes+=chunk.bytes.size()+chunk.state.BufferedBytes+queued_discarded;
@@ -72,7 +75,12 @@ void PcmReader::run(std::stop_token stop) {
                 // Keep reading while Bluetooth is blocked. Otherwise the
                 // kernel ring becomes a second FIFO of increasingly old PCM.
                 if(queue_.stats().queued+converted.size()>capacity_) {
-                    const auto discarded=queue_.trim(retained_bytes_-converted.size());
+                    const bool repeated=started<deep_until;
+                    deep_until=started+std::chrono::seconds(1);
+                    if(repeated) ++stats_.deep_trims;
+                    else ++stats_.soft_trims;
+                    const auto target=repeated?retained_bytes_:soft_bytes_;
+                    const auto discarded=queue_.trim(target>converted.size()?target-converted.size():0);
                     stats_.discarded_bytes+=discarded;
                     stats_.discarded_frames+=discarded/frame_bytes_;
                     ++stats_.latency_recoveries;

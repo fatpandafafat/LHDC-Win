@@ -5,17 +5,12 @@
 #include <atomic>
 #include <thread>
 #include <memory>
-#include <deque>
+#include "send_window.hpp"
 #include <mutex>
 #include <condition_variable>
 #include "audio/volume_sync.hpp"
 namespace lhdc {
 void inspect_playback_compatibility(Profile profile);
-// Count audio time across bitrate changes, including mixed one- and two-frame packets.
-constexpr bool media_window_full(std::size_t packets,std::uint64_t samples,std::uint32_t sample_rate) {
-    return packets>=LHDC_MEDIA_SEND_WINDOW_MAX ||
-        (packets>=LHDC_MEDIA_SEND_WINDOW && samples*1000>=std::uint64_t(sample_rate)*LHDC_MEDIA_SEND_DEPTH_MS);
-}
 struct SessionCompletion { std::uint64_t bytes; ULONG pending_signal,pending_media,pending_avrcp; };
 class MediaSession {
 public:
@@ -33,6 +28,7 @@ public:
     avdtp::ConfigurationReadback configuration_readback() const { return stream_.value().configuration_readback(); }
     void start(std::uint32_t block_samples);
     void check();
+    SendPressure pressure() const { return window_.pressure(profile_.sample_rate); }
     SendTiming send(std::span<const std::uint8_t> sdu,std::uint32_t samples);
     // Suspends the running stream so the headphones are free to serve another
     // source; the media channel stays open. Queued packets are sent first.
@@ -58,8 +54,6 @@ private:
     // stream exchanges that follow Start run on it.
     bool request(Request request);
     void serve_request();
-    SendTiming retire_media();
-    void drain_media();
     Transport transport_;
     std::unique_ptr<VolumeSync> volume_;
     Signalling protocol_;
@@ -72,12 +66,7 @@ private:
     std::atomic<bool> stop_=false,signal_failed_=false;
     std::exception_ptr monitor_error_;
     std::uint64_t sent_bytes_=0;
-    struct PendingPacket {
-        std::unique_ptr<Transport::PendingSend> request;
-        std::uint32_t samples;
-    };
-    std::deque<PendingPacket> pending_media_;
-    std::uint64_t pending_samples_=0;
+    SendWindow<Transport::PendingSend> window_;
     bool finished_=false;
     std::mutex request_mutex_;
     std::condition_variable request_done_;
