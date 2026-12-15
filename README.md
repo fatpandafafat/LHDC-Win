@@ -83,6 +83,7 @@ pwsh -NoProfile -File .\scripts\Build.ps1 -Target UI -Run
 - [更新日志](CHANGELOG.md)：按版本合并的功能改动、验证结果和使用要求。
 - [验证指南](docs/testing.md)：可复现命令、测试边界和产物管理。
 - [验证状态](docs/status.md)：有效证据与未完成项。
+- [Enco X4 高码率播放与蓝牙鼠标共用](docs/enco-x4-r28.md)记录了 r27 实测、r28 连接与发包改动，以及如何复测卡顿。
 
 `build/` 和 `evidence/local/` 被 Git 忽略。前者保存构建缓存、证书和驱动包；后者保存本机验证结果，核心证据索引见验证状态。
 
