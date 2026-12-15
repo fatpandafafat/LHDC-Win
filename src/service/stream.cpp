@@ -447,6 +447,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         std::osyncstream(std::cout)<<"{\"event\":\"codec_bitrate_changed\",\"previous_kbps\":"<<previous
             <<",\"kbps\":"<<desired<<",\"adaptive_bitrate\":"<<(adaptive?"true":"false")
             <<",\"reason\":\""<<BitrateControl::name(bitrate_control.reason())<<"\""
+            <<",\"stream_us\":"<<elapsed_us(stream_started_at)
             <<",\"queue_ms\":"<<queue_ms<<",\"pending_age_us\":"<<age_us<<",\"dropped_bytes_total\":"<<dropped<<",\"restart\":false}"<<std::endl;
     };
     // Session maxima hide when a stall happened; these reset every report so
@@ -604,7 +605,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         if(send_us>=send_stall_warning_us) {
             ++send_stalls;
             std::osyncstream(std::cout)<<"{\"event\":\"media_send_stall\",\"send_us\":"<<send_us
-                <<",\"packet\":"<<(packets+1)<<",\"elapsed_ms\":"<<elapsed_us(started)/1000
+                <<",\"packet\":"<<(packets+1)<<",\"elapsed_ms\":"<<elapsed_us(stream_started_at)/1000
                 <<",\"submit_us\":"<<timing.submit_us<<",\"io_wait_us\":"<<timing.wait_us<<",\"completion_us\":"<<timing.completion_us
                 <<",\"pending_age_us\":"<<timing.pending_age_us<<",\"io_pending\":"<<(timing.pending?"true":"false")<<"}"<<std::endl;
         }
@@ -687,6 +688,8 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
             report=std::chrono::steady_clock::now();
         }
         const auto queue_ms=1000.0*after_send.queue.queued/byte_rate;
+        if (adaptive)
+            started-=queue_pace_advance(previous_duration,submitted-nominal,queue_ms,timing.pending_age_us,timing.window_blocked);
         const auto desired=bitrate_control.observe(clock_ms(),queue_ms,after_send.dropped_bytes(),timing.pending_age_us/1000.0);
         apply_bitrate(desired,queue_ms,timing.pending_age_us,after_send.dropped_bytes());
     }

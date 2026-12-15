@@ -72,12 +72,12 @@ int main() {
         require(adaptive.reason()==Reason::backlog,"The step down names send backlog");
         require(run(adaptive,1100,1800,40,50)==900,"The backlog of the last step does not cost a second one while it settles");
         require(adaptive.observe(1900,40,0,50)==800,"Without a known MTU, congestion that goes on costs one more step");
-        require(run(adaptive,2000,7800,40,0)==800 && adaptive.observe(7900,40,0,0)==900,"A failed rate waits six seconds");
+        require(run(adaptive,2000,2800,40,0)==800 && adaptive.observe(2900,40,0,0)==900,"A failed rate waits one second");
         require(adaptive.reason()==Reason::raise,"The raise is named");
-        require(run(adaptive,8000,10800,40,0)==900 && adaptive.observe(10900,40,0,0)==1000,"The next level follows three clean seconds later");
-        require(adaptive.observe(11000,40,0,45)==900 && adaptive.reason()==Reason::probe_failed,"A raised level goes back at the first send backlog");
-        require(run(adaptive,11100,22900,40,0)==900,"A level that failed again waits a doubled delay");
-        require(adaptive.observe(23000,40,0,0)==1000,"The level is tried again after its delay");
+        require(run(adaptive,3000,3400,40,0)==900 && adaptive.observe(3500,40,0,0)==1000,"The next level follows six clean samples later");
+        require(adaptive.observe(3600,40,0,45)==1000 && adaptive.observe(3700,40,0,45)==900 && adaptive.reason()==Reason::probe_failed,"Repeated backlog ends probation");
+        require(run(adaptive,3800,5600,40,0)==900,"A level that failed again waits a doubled delay");
+        require(adaptive.observe(5700,40,0,0)==1000,"The level is tried again after its delay");
         constexpr double near_limit=LHDC_USER_QUEUE_MS-20;
         lhdc::BitrateControl trimmed({48000,24,1000},true,0,665);
         trimmed.observe(100,20,0,0);
@@ -97,22 +97,42 @@ int main() {
         lhdc::BitrateControl blocked({48000,24,1000},true,0,665);
         blocked.observe(100,20,0,0);
         require(blocked.observe(200,50,0,133.7)==500,"A full send window and rising PCM must reduce packet rate immediately");
-        require(run(blocked,300,30100,20,0)==500 && blocked.observe(30200,20,0,0)==600,"Emergency drop retains boundary backoff");
-        require(run(blocked,30300,33200,20,0)==700,"Clean link can raise at the same packet rate");
-        require(blocked.observe(33300,20,0,41)==700 && blocked.observe(33400,20,0,0)==700,"One short completion spike must not undo an equal-cost raise");
-        require(blocked.observe(33500,20,0,50)==700 && blocked.observe(33600,20,0,50)==600,"Repeated pressure must undo a probe");
-        require(blocked.observe(33700,55,0,140)==500,"Serious backlog must bypass the settling interval");
+        require(run(blocked,300,2100,20,0)==500 && blocked.observe(2200,20,0,0)==600,"Emergency drop retains boundary backoff");
+        require(run(blocked,2300,2800,20,0)==700,"Clean link can raise at the same packet rate");
+        require(blocked.observe(2900,20,0,41)==700 && blocked.observe(3000,20,0,0)==700,"One short completion spike must not undo an equal-cost raise");
+        require(blocked.observe(3100,20,0,50)==700 && blocked.observe(3200,20,0,50)==600,"Repeated pressure must undo a probe");
+        require(blocked.observe(3300,55,0,140)==500,"Serious backlog must bypass the settling interval");
+        // Reproduce the startup drop and the isolated 49.947 ms completion
+        // seen at the 500 -> 600 transition on the 679-byte X4 link.
+        lhdc::BitrateControl startup({48000,24,1000},true,0,665);
+        startup.observe(100,20,0,0);
+        require(startup.observe(200,60,0,142.929)==500,"Protect the stream during startup congestion");
+        require(run(startup,300,2200,10,0.2)==600,"Retry the boundary after two seconds");
+        require(startup.observe(2300,10,0,49.947)==600,"An isolated completion spike does not cancel the boundary probe");
+        require(run(startup,2400,4500,15,0.2)==900 && startup.observe(4600,15,0,0.2)==1000,"Recover full quality 4.4 seconds after startup drop");
+        require(run(startup,4700,13000,15,0.2)==1000,"Stay at the requested ceiling");
+        require(startup.before_packet(13050,55,0,85,true)==500,"Severe congestion still takes priority after recovery");
+        require(run(startup,13150,15050,15,0.2)==600,"A sustained high rate resets the packet-rate retry delay");
         lhdc::BitrateControl steady({48000,24,1000},true,0,665);
         require(run(steady,100,60000,near_limit,0)==1000 && steady.reason()==Reason::none,"A deep steady queue alone never forces a change");
         lhdc::BitrateControl plateau({48000,24,1000},true,0,665);
         plateau.observe(100,20,0,0);
         require(plateau.observe(200,near_limit,0,0)==900 && run(plateau,300,1200,near_limit,0)==900,"A single rise near capacity cannot trigger repeated emergency drops");
+        require(run(plateau,1300,3100,near_limit,0)==900 && plateau.observe(3200,near_limit,0,0)==1000,"A stable high queue gets a bounded wait before recovery");
+        lhdc::BitrateControl jitter({48000,24,1000},true,0,665);
+        jitter.observe(100,20,0,0);
+        require(jitter.observe(200,55,0,135)==500,"A growing queue with backlog must lower the rate");
+        // A late completion every seventh sample coincides with four raises.
+        // Each can defer the probe by one sample, never restart the entire wait.
+        for (unsigned now=300;now<=5000;now+=100)
+            jitter.observe(now,now%200==0?16:5,0,now%700==0?49.947:0.2);
+        require(jitter.bitrate()==1000,"Normal block-size variation and isolated late completions cannot pin the rate");
         lhdc::BitrateControl growth({48000,24,1000},true);
         require(growth.observe(100,20,0,0)==1000 && growth.observe(200,50,0,0)==1000 && growth.observe(300,80,0,0)==1000,"A rising queue is watched");
         require(growth.observe(400,110,0,0)==900 && growth.reason()==(110>=LHDC_USER_QUEUE_MS-30?Reason::overflow:Reason::queue_growth),"A queue that keeps rising lowers one level");
         lhdc::BitrateControl loss({48000,24,1000},true);
         require(loss.observe(100,40,1,0)==900 && loss.reason()==Reason::loss,"New PCM loss lowers one level");
-        require(loss.observe(6000,40,1,0)==900 && loss.observe(6100,40,1,0)==1000,"Only new PCM loss postpones recovery");
+        require(run(loss,200,1000,40,0,1)==900 && loss.observe(1100,40,1,0)==1000,"Only new PCM loss postpones recovery");
         lhdc::BitrateControl repeated({48000,24,1000},true,0,665);
         require(repeated.observe(100,30,1,0)==900 && repeated.observe(200,30,2,0)==500,"Fresh losses during settling reach the cheaper packet rate");
         lhdc::BitrateControl overflow({48000,24,1000},true,0,665);
@@ -130,12 +150,21 @@ int main() {
         require(tiers.observe(1300,40,0,50)==500,"Congestion that goes on goes straight to the highest rate that sends fewer packets");
         require(run(tiers,1400,3900,40,50)==500,"A level with no cheaper level below gives way only to repeated failures");
         require(tiers.observe(4000,40,0,50)==400,"The third close failure opens the protocol floor");
-        require(run(tiers,4100,9900,70,0)==400 && tiers.observe(10000,70,0,0)==500,"A deep steady queue still permits a raise after backoff");
-        require(run(tiers,10100,31200,30,0)==500 && tiers.observe(31300,30,0,0)==600,"Skipping 600 still backs off the packet-rate boundary for 30 seconds");
-        require(tiers.observe(31400,30,0,45)==500,"A raise that doubles the packet rate goes back at the first backlog");
-        require(run(tiers,31500,91300,30,0)==500 && tiers.observe(91400,30,0,0)==600,"Repeated packet-rate failure doubles the backoff");
-        require(run(tiers,91500,94300,30,0)==600 && tiers.observe(94400,30,0,0)==700,"Equal packet rates climb every three clean seconds");
-        require(run(tiers,94500,103300,30,0)==900 && tiers.observe(103400,30,0,0)==1000,"The chosen rate is reachable again");
+        require(run(tiers,4100,4900,70,0)==400 && tiers.observe(5000,70,0,0)==500,"A deep steady queue still permits a raise after backoff");
+        require(run(tiers,5100,6100,30,0)==500 && tiers.observe(6200,30,0,0)==600,"Confirm stability before doubling packet rate");
+        require(tiers.observe(6300,30,0,45)==600 && tiers.observe(6400,30,0,45)==500,"Two slow windows roll back the probe");
+        require(run(tiers,6500,10300,30,0)==500 && tiers.observe(10400,30,0,0)==600,"Repeated packet-rate failure doubles the backoff");
+        require(run(tiers,10500,10900,30,0)==600 && tiers.observe(11000,30,0,0)==700,"Equal packet rates climb after 600 ms");
+        require(run(tiers,11100,12700,30,0)==900 && tiers.observe(12800,30,0,0)==1000,"The chosen rate is reachable again");
+        lhdc::BitrateControl retries({48000,24,600},true,0,665);
+        retries.observe(100,20,0,0);
+        std::uint64_t event_ms=200;
+        for (const auto delay:{2000u,4000u,8000u,12000u,12000u}) {
+            require(retries.observe(event_ms,60,0,135)==500,"Congestion rolls back to two frames per packet");
+            require(run(retries,event_ms+100,event_ms+delay-100,20,0)==500,"No repeated probes during cooldown");
+            require(retries.observe(event_ms+delay,20,0,0)==600,"Retry delay must be capped");
+            event_ms+=delay+100;
+        }
         lhdc::BitrateControl fractional({44100,24,900},true);
         require(fractional.bitrate()==900 && fractional.observe(100,near_limit,0,50)==800,"44.1 kHz uses the actual encoder bitrate ladder");
         lhdc::BitrateControl low({48000,24,320},true);
@@ -178,7 +207,7 @@ int main() {
         tier_floor.observe(8250,20,0,160);
         tier_floor.reset_observations(80000,500);
         require(tier_floor.observe(80100,near_limit,500,0)==500,"Resume ignores stale pending age, queue growth and suspended losses");
-        require(run(tier_floor,80200,94900,70,0,500)==500 && tier_floor.observe(95000,70,500,0)==600,"Suspended time does not count toward 15 clean seconds");
+        require(run(tier_floor,80200,81100,70,0,500)==500 && tier_floor.observe(81200,70,500,0)==600,"Suspended time does not count toward 1.2 clean seconds");
         const auto targeted_follow=lhdc::follow_pcm({48000,24,600},44100,24,false);
         require(targeted_follow.sample_rate==44100&&targeted_follow.kbps==600,"A targeted rate follows the PCM sample rate");
         {

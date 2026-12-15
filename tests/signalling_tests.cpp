@@ -26,6 +26,12 @@ constexpr auto origin=std::chrono::steady_clock::time_point{};
 static_assert(lhdc::media_deadline(origin+5ms,origin,5ms)==origin+5ms);
 static_assert(lhdc::media_deadline(origin+5ms,origin+60ms,5ms)==origin+62500us);
 static_assert(lhdc::media_deadline(origin+5ms,origin+60ms,10ms)==origin+65ms);
+static_assert(lhdc::queue_pace_advance(5ms,0ms,180,100,false)==250us);
+static_assert(lhdc::queue_pace_advance(10ms,0ms,180,100,false)==500us);
+static_assert(lhdc::queue_pace_advance(5ms,0ms,40,100,false)==0ms);
+static_assert(lhdc::queue_pace_advance(5ms,2ms,180,100,false)==0ms);
+static_assert(lhdc::queue_pace_advance(5ms,0ms,180,20000,false)==0ms);
+static_assert(lhdc::queue_pace_advance(5ms,0ms,180,100,true)==0ms);
 struct Link {
     std::deque<av::Bytes> incoming;
     std::vector<av::Bytes> outgoing;

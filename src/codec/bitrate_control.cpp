@@ -15,18 +15,17 @@ constexpr std::uint64_t settle_ms=800;
 // Congestion this soon after a step down is the same event going on: the step
 // did not relieve the link.
 constexpr std::uint64_t chain_ms=2000;
-// A raise waits for this long a clean run. A raise that doubles the packet
-// rate on the air waits longer. A raised level is on probation for
-// probation_ms.
-constexpr std::uint64_t raise_stable_ms=3000,costly_raise_stable_ms=15000,probation_ms=3000;
-// A level that is left is not tried again before its delay. The delay doubles
-// with every departure, so a level the link cannot carry is left alone, and it
-// starts over once the level held for hold_ms.
-constexpr std::uint64_t base_retry_ms=6000,max_retry_ms=60000,hold_ms=60000;
-// As in r23, probing a step that doubles the packet rate needs longer backoff.
-constexpr std::uint64_t costly_retry_ms=30000,costly_max_retry_ms=600000;
+// Confirm recovery before increasing packet rate. Once across that boundary,
+// six quiet samples suffice for each step with the same packets per second.
+constexpr std::uint64_t raise_stable_ms=600,costly_raise_stable_ms=1200,probation_ms=1000;
+// Allow a deep queue to drain first, but keep a steady plateau eligible.
+constexpr std::uint64_t deep_queue_stable_ms=3000;
+// Back off only the steps we left. A transient at stream start must not
+// consume most of a song even when a later probe also fails.
+constexpr std::uint64_t base_retry_ms=1000,max_retry_ms=8000,hold_ms=8000;
+constexpr std::uint64_t costly_retry_ms=2000,costly_max_retry_ms=12000;
 // Congestion signals, sampled every 100 ms.
-constexpr double pressure_pending_ms=40,urgent_pending_ms=100;
+constexpr double pressure_pending_ms=40,window_pressure_ms=80,urgent_pending_ms=100;
 constexpr double growth_ms=30,urgent_growth_ms=10;
 constexpr double overflow_queue_ms=LHDC_USER_QUEUE_MS-30;
 constexpr unsigned pressure_sample_count=3;
@@ -122,7 +121,7 @@ std::uint32_t BitrateControl::sample(std::uint64_t now_ms,double queue_ms,std::u
     // The reader may have trimmed the queue since the peak. Only combine
     // a transient peak with independent evidence of transport pressure.
     const bool rising=peak_queue_ms_-lowest>=growth_ms;
-    const bool early=near_full && pending_ms>=80 && (dropped || rising);
+    const bool early=near_full && pending_ms>=window_pressure_ms && (dropped || rising);
     const bool severe=early || (max_pending_ms_>=urgent_pending_ms && (dropped || rising));
     const bool emergency=severe && mtu_known_ && cheaper_level(index_)<index_;
     if (!emergency && now_ms-last_sample_<sample_interval_ms) return bitrate();
@@ -161,10 +160,12 @@ std::uint32_t BitrateControl::sample(std::uint64_t now_ms,double queue_ms,std::u
             return bitrate();
         }
     }
-    // A single short peak at the same packet rate is insufficient evidence
-    // to undo a raise. Guard the packet-rate boundary immediately.
+    // Even a successful transition to one frame per packet can see a single
+    // slow completion. Require confirmation unless the queue or window is at risk.
     const bool probing=now_ms<probation_until_;
-    const bool probe_pressure=growing || (backlog && (!mtu_known_ || costlier(index_) || pressure_samples_>=2));
+    const bool sustained=pressure_samples_>=2;
+    const bool window_pressure=pending_ms>=window_pressure_ms || (near_full && backlog);
+    const bool probe_pressure=growing || window_pressure || sustained;
     const bool congested=urgent || (probing && probe_pressure) || pressure_samples_>=pressure_sample_count;
     const auto cause=dropped?Reason::loss:overflow?Reason::overflow:backlog?Reason::backlog:Reason::queue_growth;
     if (congested && probing) {
@@ -216,15 +217,19 @@ std::uint32_t BitrateControl::sample(std::uint64_t now_ms,double queue_ms,std::u
             last_drop_=now_ms; dropped_once_=true;
             moved(now_ms,cause);
         }
-    } else if (backlog || growing) {
+    } else if (growing || window_pressure || sustained || near_full) {
         stable_since_=now_ms;
-    } else if (index_+1<levels_.size() && now_ms>=retry_after_[index_+1] &&
-        now_ms-stable_since_>=(costlier(index_+1)?costly_raise_stable_ms:raise_stable_ms)) {
+    } else if (!backlog && index_+1<levels_.size() && now_ms>=retry_after_[index_+1]) {
+        // One mildly late sample skips a probe without erasing prior stable time.
+        const auto stable_ms=queue_ms>=overflow_queue_ms ? deep_queue_stable_ms :
+            costlier(index_+1) ? costly_raise_stable_ms : raise_stable_ms;
+        if (now_ms-stable_since_<stable_ms) return bitrate();
         probe_from_=index_;
         ++index_;
         stable_since_=now_ms;
         entered_at_=now_ms;
         probation_until_=now_ms+probation_ms;
+        floor_hits_=0;
         pressure_samples_=0;
         reason_=Reason::raise;
     }

@@ -10,8 +10,8 @@ namespace lhdc {
 // little of it as it can:
 // - Congestion is send backlog, a PCM queue that is growing, lost PCM or a
 //   queue about to overflow. A queue that is merely deep but steady is not
-//   congestion: the sender paces in real time, so a backlog left by an earlier
-//   stall never drains on its own, and treating it as congestion kept the
+//   congestion: a backlog left by a stall can take seconds to drain,
+//   and treating it as congestion kept the
 //   ladder at 400 kbps for minutes on a clean link.
 // - Severe backlog with rising PCM skips equal-packet-rate steps. For
 //   milder pressure, take one step. When congestion goes on after the
@@ -21,7 +21,7 @@ namespace lhdc {
 // - A level that sends no fewer packets than any level below it gives way only
 //   to repeated close failures.
 // - Raises go one step at a time after a short clean run, and every raise is on
-//   probation. A failed probe doubles the wait before that level is tried again.
+//   probation. Repeated failures back off up to a bounded retry interval.
 class BitrateControl {
 public:
     enum class Reason { none,backlog,queue_growth,overflow,loss,probe_failed,raise };
@@ -60,8 +60,7 @@ private:
     // same event going on, not a new one.
     std::uint64_t last_drop_=0;
     bool dropped_once_=false;
-    // A raised level is on probation until this time: the first sign of send
-    // backlog sends it back to probe_from_ before the PCM queue overflows.
+    // A probe under sustained pressure returns to probe_from_.
     std::uint64_t probation_until_=0;
     std::size_t probe_from_=0;
     // After a step down, evidence of the same event is not counted again

@@ -10,6 +10,17 @@ constexpr auto media_deadline(std::chrono::steady_clock::time_point nominal,
     const auto earliest=previous+previous_duration/2;
     return earliest>nominal ? earliest : nominal;
 }
+// Preroll, resume and a soft trim can leave a deep queue even with an
+// on-time sender. Recover at most 5% per packet while the link has room.
+// Never add catch-up debt when a late send already moved us behind schedule.
+constexpr auto queue_pace_advance(std::chrono::steady_clock::duration packet_duration,
+                                  std::chrono::steady_clock::duration lateness,
+                                  double queue_ms,std::int64_t pending_us,bool window_blocked) {
+    using namespace std::chrono;
+    if (queue_ms<=40 || window_blocked || pending_us>=20000 || lateness>=milliseconds(1))
+        return steady_clock::duration::zero();
+    return packet_duration/20;
+}
 class Pacer {
 public:
     Pacer();
