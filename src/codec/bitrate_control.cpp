@@ -132,11 +132,25 @@ std::uint32_t BitrateControl::observe(std::uint64_t now_ms,double queue_ms,std::
     const bool overflow=queue_ms>=overflow_queue_ms && (backlog || growth>=urgent_growth_ms);
     pressure_samples_=backlog||growing ? pressure_samples_+1 : 0;
     const bool urgent=dropped || overflow || (pending_ms>=urgent_pending_ms && growth>=urgent_growth_ms);
-    // A level that was just raised has not proven anything yet. Send backlog
-    // during its first seconds means the link cannot carry it; going back at
-    // once costs nothing, waiting for the queue to fill costs a gap.
+    // A full transmit window plus rising PCM means a smaller one-frame
+    // packet may arrive too late to prevent an overflow. Skip equal-cost
+    // rates, including during settling. A delayed completion alone is common.
+    if (mtu_known_ && pending_ms>=urgent_pending_ms && growth>=growth_ms) {
+        const auto cheaper=cheaper_level(index_);
+        if (cheaper<index_) {
+            leave(now_ms,cheaper);
+            index_=cheaper;
+            moved(now_ms,dropped?Reason::loss:overflow?Reason::overflow:Reason::backlog);
+            last_drop_=now_ms;
+            dropped_once_=true;
+            return bitrate();
+        }
+    }
+    // A single short peak at the same packet rate is insufficient evidence
+    // to undo a raise. Guard the packet-rate boundary immediately.
     const bool probing=now_ms<probation_until_;
-    const bool congested=urgent || (probing && (backlog||growing)) || pressure_samples_>=pressure_sample_count;
+    const bool probe_pressure=growing || (backlog && (!mtu_known_ || costlier(index_) || pressure_samples_>=2));
+    const bool congested=urgent || (probing && probe_pressure) || pressure_samples_>=pressure_sample_count;
     const auto cause=dropped?Reason::loss:overflow?Reason::overflow:backlog?Reason::backlog:Reason::queue_growth;
     if (congested && probing) {
         // A probe that failed returns to the level it came from.

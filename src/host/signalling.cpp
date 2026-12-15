@@ -85,6 +85,17 @@ bool Signalling::request(av::Signal signal,const av::Bytes& payload) {
         throw std::runtime_error("Unexpected AVDTP Accept payload for signal "+std::to_string(unsigned(signal)));
     return response.type==av::MessageType::accept;
 }
+av::Bytes Signalling::close_or_abort(const av::Bytes& seid) {
+    auto response=exchange(av::Signal::close,seid);
+    if (response.type==av::MessageType::accept) return response.payload;
+    // Enco X4 sometimes answers Close with BAD_ACP_SEID after an idle probe.
+    // Only a confirmed Abort can complete teardown in that case.
+    if (response.type==av::MessageType::reject && response.payload==av::Bytes{0x12}) {
+        std::osyncstream(std::cout)<<"{\"event\":\"avdtp_close_recovery\",\"error\":18}"<<std::endl;
+        return accept(av::Signal::abort,seid);
+    }
+    throw std::runtime_error("AVDTP Close rejected, payload="+av::hex(response.payload));
+}
 av::Bytes Signalling::accept(av::Signal signal,const av::Bytes& payload) {
     auto response=exchange(signal,payload);
     if (response.type!=av::MessageType::accept)

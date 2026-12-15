@@ -13,15 +13,15 @@ namespace lhdc {
 //   congestion: the sender paces in real time, so a backlog left by an earlier
 //   stall never drains on its own, and treating it as congestion kept the
 //   ladder at 400 kbps for minutes on a clean link.
-// - One congestion event costs one step. When congestion goes on after the
+// - Severe backlog with rising PCM skips equal-packet-rate steps. For
+//   milder pressure, take one step. When congestion goes on after the
 //   step has settled, the ladder goes straight to the highest rate that sends
 //   fewer packets, because the radio is limited by packets per second and the
 //   steps in between send as many packets as the rate that failed.
 // - A level that sends no fewer packets than any level below it gives way only
 //   to repeated close failures.
 // - Raises go one step at a time after a short clean run, and every raise is on
-//   probation: the first backlog sends it back and doubles the wait before that
-//   level is tried again.
+//   probation. A failed probe doubles the wait before that level is tried again.
 class BitrateControl {
 public:
     enum class Reason { none,backlog,queue_growth,overflow,loss,probe_failed,raise };

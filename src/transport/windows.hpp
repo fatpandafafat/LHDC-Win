@@ -43,6 +43,7 @@ public:
         PendingSend(const PendingSend&)=delete;
         PendingSend& operator=(const PendingSend&)=delete;
         SendTiming wait(DWORD timeout_ms=10000);
+        bool completed() const;
         std::int64_t pending_age_us() const;
         const SendTiming& timing() const { return timing_; }
     private:

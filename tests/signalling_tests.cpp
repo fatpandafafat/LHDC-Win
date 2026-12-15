@@ -1,5 +1,6 @@
 #include "host/signalling.hpp"
 #include "host/media_session.hpp"
+#include "host/pacer.hpp"
 #include <deque>
 #include <iostream>
 #include <stdexcept>
@@ -20,6 +21,11 @@ static_assert(lhdc::media_window_full(10,10*480,48000));
 static_assert(lhdc::media_window_full(15,10*240+5*480,48000));
 static_assert(!lhdc::media_window_full(3,5000,48000));
 static_assert(lhdc::media_window_full(32,3200,48000));
+using namespace std::chrono_literals;
+constexpr auto origin=std::chrono::steady_clock::time_point{};
+static_assert(lhdc::media_deadline(origin+5ms,origin,5ms)==origin+5ms);
+static_assert(lhdc::media_deadline(origin+5ms,origin+60ms,5ms)==origin+62500us);
+static_assert(lhdc::media_deadline(origin+5ms,origin+60ms,10ms)==origin+65ms);
 struct Link {
     std::deque<av::Bytes> incoming;
     std::vector<av::Bytes> outgoing;
@@ -41,6 +47,24 @@ struct Link {
 };
 int main() {
     try {
+        {
+            Link link;auto protocol=link.protocol();
+            link.incoming={av::unhex("030812"),av::unhex("120a")};
+            require(protocol.close_or_abort({12}).empty(),"Close rejection must recover via Abort");
+            require(link.outgoing==std::vector<av::Bytes>{av::unhex("00080c"),av::unhex("100a0c")},
+                "Abort must target the same endpoint with a new transaction label");
+        }
+        {
+            Link link;auto protocol=link.protocol();
+            link.incoming={av::unhex("030812"),av::unhex("130a31")};
+            rejects([&]{protocol.close_or_abort({12});},"Abort rejection must fail teardown");
+        }
+        {
+            Link link;auto protocol=link.protocol();
+            link.incoming={av::unhex("030831")};
+            rejects([&]{protocol.close_or_abort({12});},"Unrelated Close rejection must propagate");
+            require(link.outgoing.size()==1,"Unexpected rejection must not trigger Abort");
+        }
         {
             Link link;auto protocol=link.protocol();
             link.incoming={av::command(1,av::Signal::discover)};

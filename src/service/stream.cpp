@@ -405,6 +405,9 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
     // Session maxima hide when a stall happened; these reset every report so
     // a recovery can be matched to the second it occurred in.
     std::int64_t window_send_us=0,window_pending_age_us=0;
+    std::int64_t window_gap_us=0;
+    auto previous_submit=started;
+    auto previous_duration=std::chrono::steady_clock::duration::zero();
     // A stream that carries only digital silence still takes the radio, and a
     // headphone connected to a phone as well then plays the phone with gaps.
     // Silence suspends the stream and the first audible block starts it again;
@@ -451,6 +454,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
             encoder_discarded_samples+=buffered;
             discarded_frames=block_discarded_frames;
             started=pace_origin();
+            previous_duration={};
             std::osyncstream(std::cout)<<"{\"event\":\"media_timeline_resync\",\"skipped_samples\":"<<skipped
                 <<",\"encoder_discarded_samples\":"<<buffered<<"}"<<std::endl;
         }
@@ -489,6 +493,7 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
             suspended_samples=0; peer_hold=false; peer_quiet_seen=false;
             bitrate_control.reset_observations(clock_ms(),reader.stats().dropped_bytes());
             started=pace_origin();
+            previous_duration={};
             publish_active_bitrate(encoder.bitrate());
             publish_active_ceiling(profile.kbps);
             publish_active_format(profile.sample_rate,profile.bits);
@@ -510,11 +515,19 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
         const auto sdu=packetizer.pack(packet);
         if (sdu.empty()) continue;
         const auto wait_started=std::chrono::steady_clock::now();
-        pacer.wait_until(started+std::chrono::nanoseconds(frames*encoder.block_samples()*1000000000ull/profile.sample_rate));
+        const auto nominal=started+std::chrono::nanoseconds(frames*encoder.block_samples()*1000000000ull/profile.sample_rate);
+        pacer.wait_until(media_deadline(nominal,previous_submit,previous_duration));
         max_wait_us=std::max(max_wait_us,elapsed_us(wait_started));
         const auto send_started=std::chrono::steady_clock::now();
         const auto timing=session.send(sdu,packet.frames*encoder.block_samples());
         const auto send_us=elapsed_us(send_started);
+        const auto submitted=std::chrono::steady_clock::now();
+        if (previous_duration.count()) {
+            const auto gap=std::chrono::duration_cast<std::chrono::microseconds>(submitted-previous_submit).count();
+            window_gap_us=std::max(window_gap_us,gap);
+        }
+        previous_submit=submitted;
+        previous_duration=std::chrono::nanoseconds(packet.frames*encoder.block_samples()*1000000000ull/profile.sample_rate);
         max_send_us=std::max(max_send_us,send_us);
         max_submit_us=std::max(max_submit_us,timing.submit_us);
         max_io_wait_us=std::max(max_io_wait_us,timing.wait_us);
@@ -594,13 +607,14 @@ void transfer(DirectPcm& pcm,HANDLE stop,Profile profile,const HfpWatcher& hfp,b
                 << ",\"brb_completions\":" << (link_known?link.BrbCompletions:0ull)
                 << ",\"max_encode_us\":" << max_encode_us << ",\"max_wait_us\":" << max_wait_us << ",\"max_report_us\":" << max_report_us << ",\"max_profile_us\":" << max_profile_us << ",\"max_state_us\":" << max_state_us << ",\"max_log_us\":" << max_log_us
                 << ",\"window_send_us\":" << window_send_us << ",\"window_pending_age_us\":" << window_pending_age_us
+                << ",\"window_submit_gap_us\":" << window_gap_us
                 << ",\"max_link_query_us\":" << house.max_link_query_us << ",\"max_spatial_us\":" << house.max_spatial_us
                 << ",\"max_settings_us\":" << house.max_settings_us << ",\"hfp_poll_failures\":" << hfp.poll_failures()
                 << ",\"packets_per_second\":" << (packets-report_packets)*1000000.0/std::max<std::int64_t>(1,std::chrono::duration_cast<std::chrono::microseconds>(report_started-report).count())
                 << "}";
             progress.submit(snapshot.str());
             report_packets=packets;
-            window_send_us=0;window_pending_age_us=0;
+            window_send_us=0;window_pending_age_us=0;window_gap_us=0;
             max_log_us=std::max(max_log_us,elapsed_us(log_started));
             max_report_us=std::max(max_report_us,elapsed_us(report_started));
             report=std::chrono::steady_clock::now();

@@ -20,7 +20,13 @@ void MediaSession::discover() {
     transport_.open();
     const auto info=transport_.info();
     std::osyncstream(std::cout) << "{\"event\":\"channel_open\",\"channel_id\":1,\"in_mtu\":" << info.InMtu << ",\"out_mtu\":" << info.OutMtu << "}\n";
-    const auto endpoints=av::endpoints(protocol_.accept(av::Signal::discover));
+    auto endpoints=av::endpoints(protocol_.accept(av::Signal::discover));
+    // A hint only. Always rediscover and revalidate the advertised codec.
+    static thread_local std::uint8_t preferred_seid=0;
+    const auto hint=std::find_if(endpoints.begin(),endpoints.end(),[](const auto& endpoint){
+        return endpoint.seid==preferred_seid;
+    });
+    if (hint!=endpoints.end()) std::rotate(endpoints.begin(),hint,hint+1);
     std::string incompatible;
     for (const auto& endpoint:endpoints) {
         if (!endpoint.sink || endpoint.media_type!=0 || endpoint.in_use) continue;
@@ -34,7 +40,7 @@ void MediaSession::discover() {
         if (!v5) continue;
         try { av::select_configuration(caps,profile_); }
         catch (const std::runtime_error& error) { incompatible=error.what();continue; }
-        peer_caps_=caps; remote_seid_=endpoint.seid; break;
+        peer_caps_=caps; remote_seid_=endpoint.seid; preferred_seid=remote_seid_; break;
     }
     if (!remote_seid_) throw std::runtime_error(incompatible.empty()?"No available LHDC V5 endpoint":"No compatible LHDC V5 endpoint: "+incompatible);
 }
@@ -51,7 +57,10 @@ void MediaSession::configure(Profile profile) {
         stream_->abort(); protocol_.set_configuration({}); stream_.reset();
     }
     profile_=profile; protocol_.set_profile(profile);
-    stream_.emplace([&](av::Signal signal,const av::Bytes& payload){return protocol_.accept(signal,payload);},remote_seid_,selected,peer_caps_);
+    stream_.emplace([this](av::Signal signal,const av::Bytes& payload){
+        if (signal==av::Signal::close) return protocol_.close_or_abort(payload);
+        return protocol_.accept(signal,payload);
+    },remote_seid_,selected,peer_caps_);
     stream_->configure(); protocol_.set_configuration(selected);
     const bool exact=stream_->configuration_readback()==av::ConfigurationReadback::exact;
     const auto event=exact?"configuration_verified":"configuration_accepted";
@@ -179,15 +188,24 @@ SendTiming MediaSession::send(std::span<const std::uint8_t> sdu,std::uint32_t sa
     SendTiming timing;
     // Retire in RTP order. The negotiated ceiling can be twice the current
     // bitrate, so a byte budget would grow just when the link is struggling.
-    while (media_window_full(pending_media_.size(),pending_samples_,profile_.sample_rate))
-        timing=retire_media();
+    // Retire the completed prefix promptly. The first unfinished request
+    // is the oldest, even if later transfers completed out of order.
+    while (!pending_media_.empty()) {
+        const auto& head=*pending_media_.front().request;
+        if (!media_window_full(pending_media_.size(),pending_samples_,profile_.sample_rate) &&
+            !head.completed()) break;
+        const auto retired=retire_media();
+        timing.wait_us+=retired.wait_us;
+        timing.completion_us+=retired.completion_us;
+        timing.pending_age_us=std::max(timing.pending_age_us,retired.pending_age_us);
+        timing.pending=timing.pending || retired.pending;
+    }
     auto request=transport_.begin_send(sdu,LHDC_CHANNEL_MEDIA);
     timing.submit_us=request->timing().submit_us;
     timing.pending=timing.pending || request->timing().pending;
     pending_media_.push_back({std::move(request),samples});
     pending_samples_+=samples;
-    for (const auto& pending:pending_media_)
-        timing.pending_age_us=std::max(timing.pending_age_us,pending.request->pending_age_us());
+    timing.pending_age_us=std::max(timing.pending_age_us,pending_media_.front().request->pending_age_us());
     sent_bytes_+=sdu.size();
     return timing;
 }

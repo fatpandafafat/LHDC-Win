@@ -408,11 +408,15 @@ Transport::PendingSend::~PendingSend() {
     }
     CloseHandle(overlapped_.hEvent);
 }
-std::int64_t Transport::PendingSend::pending_age_us() const {
-    if (!active_) return 0;
+bool Transport::PendingSend::completed() const {
+    if (!active_) return true;
     const auto result=WaitForSingleObject(overlapped_.hEvent,0);
-    if (result==WAIT_OBJECT_0) return 0;
+    if (result==WAIT_OBJECT_0) return true;
     if (result!=WAIT_TIMEOUT) win_error("Send completion status");
+    return false;
+}
+std::int64_t Transport::PendingSend::pending_age_us() const {
+    if (completed()) return 0;
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-submitted_).count();
 }
 SendTiming Transport::PendingSend::wait(DWORD timeout_ms) {

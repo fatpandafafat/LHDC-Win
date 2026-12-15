@@ -69,6 +69,14 @@ int main() {
         require(run(adaptive,11100,22900,40,0)==900,"A level that failed again waits a doubled delay");
         require(adaptive.observe(23000,40,0,0)==1000,"The level is tried again after its delay");
         constexpr double near_limit=LHDC_USER_QUEUE_MS-20;
+        lhdc::BitrateControl blocked({48000,24,1000},true,0,665);
+        blocked.observe(100,20,0,0);
+        require(blocked.observe(200,50,0,133.7)==500,"A full send window and rising PCM must reduce packet rate immediately");
+        require(run(blocked,300,30100,20,0)==500 && blocked.observe(30200,20,0,0)==600,"Emergency drop retains boundary backoff");
+        require(run(blocked,30300,33200,20,0)==700,"Clean link can raise at the same packet rate");
+        require(blocked.observe(33300,20,0,41)==700 && blocked.observe(33400,20,0,0)==700,"One short completion spike must not undo an equal-cost raise");
+        require(blocked.observe(33500,20,0,50)==700 && blocked.observe(33600,20,0,50)==600,"Repeated pressure must undo a probe");
+        require(blocked.observe(33700,55,0,140)==500,"Serious backlog must bypass the settling interval");
         lhdc::BitrateControl steady({48000,24,1000},true,0,665);
         require(run(steady,100,60000,near_limit,0)==1000 && steady.reason()==Reason::none,"A deep steady queue alone never forces a change");
         lhdc::BitrateControl plateau({48000,24,1000},true,0,665);

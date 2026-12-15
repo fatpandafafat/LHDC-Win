@@ -10,6 +10,7 @@ public:
     Signalling(Transport& transport,Profile profile);
     Signalling(Profile profile,Send send,Receive receive):send_(std::move(send)),receive_(std::move(receive)),profile_(profile){}
     avdtp::Bytes accept(avdtp::Signal signal,const avdtp::Bytes& payload={});
+    avdtp::Bytes close_or_abort(const avdtp::Bytes& seid);
     void set_configuration(avdtp::Bytes selected) { selected_=std::move(selected); }
     void set_profile(Profile profile) { profile_=profile; }
     // Sends a command the peer may refuse. True when it was accepted.
